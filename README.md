@@ -51,7 +51,7 @@ flutter analyze
 flutter test
 ```
 
-推送到 GitHub 后，`.github/workflows/android-apk.yml` 会自动执行 `flutter analyze`、`flutter test` 并打包生成可安装的 `app-release.apk`（在 GitHub Actions 的 Artifacts 中直接下载安装到 Android 手机）。
+推送到 GitHub 后，`.github/workflows/android-apk.yml` 会自动执行 `flutter analyze`、`flutter test` 并打包生成可安装的 `app-release.apk`；打 `v*` 标签后会自动发布到 [Releases 页面](https://github.com/aa-xiaoshu/campus-ddl-helper/releases)，手机浏览器免登录直接下载 `.apk` 安装。
 
 ## License
 

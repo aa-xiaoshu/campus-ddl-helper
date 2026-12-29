@@ -8,6 +8,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   analyze-test-and-build:
     runs-on: ubuntu-latest
@@ -20,6 +23,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+          cache: 'gradle'
 
       - name: Setup Flutter (stable)
         uses: subosito/flutter-action@v2
@@ -45,3 +49,16 @@ jobs:
           name: campus-ddl-android-apk
           path: build/app/outputs/flutter-apk/app-release.apk
           retention-days: 30
+
+      - name: Publish GitHub Release APK on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APK_NAME="campus-ddl-helper-${TAG}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "${APK_NAME}"
+          gh release create "${TAG}" "${APK_NAME}" \
+            --title "高校 DDL 助手 ${TAG}" \
+            --notes "Android 安装包直接点击下方 \`${APK_NAME}\` 下载安装（纯本地只读，内嵌中文离线 OCR 模型，无需 API Key）。" \
+            || gh release upload "${TAG}" "${APK_NAME}" --clobber
