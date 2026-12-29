@@ -211,5 +211,22 @@ void main() {
       expect(drafts.first.location, '一教A302');
       expect(drafts.first.seatNumber, '09号');
     });
+
+    test('summarizes long verbose WeChat notice into crisp title and key-point note', () {
+      const verbose =
+          '@所有人 各位同学大家好！请大家务必注意，本周五晚23:59前把《计算机网络》第三次实验报告（PDF格式，命名学号+姓名）提交到学习通，逾期系统自动关闭不再补交，请互相转告谢谢！';
+      final drafts = ChineseNoticeParser.parseMultiLineText(verbose, now: monday);
+      expect(drafts, hasLength(1));
+      final d = drafts.first;
+      expect(d.courseName, '计算机网络');
+      expect(d.title, '第三次实验报告');
+      expect(d.title.length, lessThanOrEqualTo(18));
+      expect(d.deadline, DateTime(2027, 1, 1, 23, 59));
+      expect(d.note, isNotNull);
+      expect(d.note, contains('学习通'));
+      expect(d.note, contains('PDF'));
+      expect(d.note, isNot(contains('@所有人')));
+      expect(d.note!.length, lessThanOrEqualTo(48));
+    });
   });
 }

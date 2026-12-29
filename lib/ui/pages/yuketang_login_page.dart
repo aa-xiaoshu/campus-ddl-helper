@@ -5,6 +5,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import '../../adapters/yuketang/yuketang_adapter.dart';
 import '../../core/theme.dart';
 import '../../services/webview_cookie_bridge.dart';
+import '../widgets/app_toast.dart';
 
 class YuketangLoginResult {
   const YuketangLoginResult({required this.host, required this.cookie});
@@ -83,13 +84,7 @@ class _YuketangLoginPageState extends State<YuketangLoginPage> {
           );
         }
       } else if (manualTrigger && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              '尚未检测到雨课堂登录态（sessionid），请完成登录并看到课程列表后再点「我已登录」，或从右上角菜单粘贴电脑端 Cookie。',
-            ),
-          ),
-        );
+        showAppToast(context, '尚未检测到雨课堂登录态，请登录后看到课程列表再试。');
       }
     } finally {
       _extracting = false;

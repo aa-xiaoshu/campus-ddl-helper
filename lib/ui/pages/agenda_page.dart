@@ -5,6 +5,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../pages/webview_launcher_page.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
 import '../widgets/task_card.dart';
 
@@ -431,15 +432,12 @@ class _AgendaPageState extends State<AgendaPage> {
                                   now: now,
                                   onHide: () {
                                     controller.setTaskHidden(task, true);
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      SnackBar(
-                                        content: Text('已隐藏「${task.title}」'),
-                                        action: SnackBarAction(
-                                          label: '撤销',
-                                          onPressed: () => controller
-                                              .setTaskHidden(task, false),
-                                        ),
-                                      ),
+                                    showAppToast(
+                                      context,
+                                      '已隐藏「${task.title}」',
+                                      actionLabel: '撤销',
+                                      onAction: () => controller
+                                          .setTaskHidden(task, false),
                                     );
                                   },
                                   onTogglePin: () => controller.setTaskPinned(
@@ -661,9 +659,7 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
   Future<void> _saveChanges() async {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('标题不能为空')),
-      );
+      showAppToast(context, '标题不能为空');
       return;
     }
     setState(() => _saving = true);

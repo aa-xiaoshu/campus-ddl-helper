@@ -3,6 +3,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/theme.dart';
 import '../../services/webview_cookie_bridge.dart';
+import '../widgets/app_toast.dart';
 
 /// 超星学习通官方网页登录页：
 /// 用户直接在官方页面完成密码/验证码/学校统一认证登录，本应用绝不保存密码，
@@ -73,11 +74,7 @@ class _ChaoxingLoginPageState extends State<ChaoxingLoginPage> {
           Navigator.pop(context, WebViewCookieBridge.toHeader(merged));
         }
       } else if (manualTrigger && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('尚未检测到有效登录态，请先完成登录并进入学习通首页后再点此按钮。'),
-          ),
-        );
+        showAppToast(context, '尚未检测到有效登录态，请先完成登录后再点此按钮。');
       }
     } finally {
       _extracting = false;
@@ -115,9 +112,7 @@ class _ChaoxingLoginPageState extends State<ChaoxingLoginPage> {
     if (pasted != null && pasted.contains('vc3=') && mounted) {
       Navigator.pop(context, pasted);
     } else if (pasted != null && pasted.isNotEmpty && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('未检测到 vc3 字段，请确认复制的是完整的学习通 Cookie。')),
-      );
+      showAppToast(context, '未检测到 vc3 字段，请确认复制的是完整的学习通 Cookie。');
     }
   }
 

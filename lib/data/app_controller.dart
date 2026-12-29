@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -383,28 +384,41 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> syncChaoxing() async {
+  Future<void> syncChaoxing({bool forceFull = false}) async {
     if (isSyncing) return;
     final cookie = await _sessionStore.readChaoxingCookie();
     if (cookie == null || cookie.isEmpty) {
-      lastError = '尚未连接学习通，请先在「工具」页通过官方网页登录。';
+      lastError = '尚未连接学习通，请先在「工具」页登录。';
       notifyListeners();
       return;
     }
 
     isSyncing = true;
     lastError = null;
-    statusBanner = '正在同步学习通课程…';
+    statusBanner = '正在同步学习通…';
     notifyListeners();
 
+    var failedCourses = 0;
     try {
-      final fetchedCourses = await _chaoxing.fetchCourses(
-        cookieHeader: cookie,
-        onAudit: _recordAudit,
-      );
-      await _db.upsertCoursesPreservingSettings(fetchedCourses);
-      _courses = await _db.getAllCourses();
-      notifyListeners();
+      final existingChaoxing =
+          _courses.where((c) => c.platform == 'chaoxing').toList();
+      final needRefreshCourseList = forceFull ||
+          existingChaoxing.isEmpty ||
+          existingChaoxing.every(
+            (c) =>
+                c.lastSyncedAt == null ||
+                DateTime.now().difference(c.lastSyncedAt!).inHours >= 6,
+          );
+
+      if (needRefreshCourseList) {
+        final fetchedCourses = await _chaoxing.fetchCourses(
+          cookieHeader: cookie,
+          onAudit: _recordAudit,
+        );
+        await _db.upsertCoursesPreservingSettings(fetchedCourses);
+        _courses = await _db.getAllCourses();
+        notifyListeners();
+      }
 
       final activeCourses = _courses
           .where((c) =>
@@ -412,31 +426,53 @@ class AppController extends ChangeNotifier {
               c.trackingMode != CourseTrackingMode.hidden)
           .toList();
 
+      final now = DateTime.now();
       for (var i = 0; i < activeCourses.length; i++) {
         final c = activeCourses[i];
         statusBanner =
-            '学习通同步中（${i + 1}/${activeCourses.length}）：${c.name}';
+            '同步中（${i + 1}/${activeCourses.length}）：${c.name}';
         notifyListeners();
 
-        final bundle = await _chaoxing.syncCourse(
-          course: c,
-          cookieHeader: cookie,
-          fetchTaskPoints: c.trackingMode == CourseTrackingMode.full,
-          fetchFiles: c.trackingMode == CourseTrackingMode.full,
-          onAudit: _recordAudit,
-        );
-        await _db.updateCourse(bundle.course);
-        await _db.upsertTasksPreservingFlags(bundle.tasks);
-        await _db.upsertGradeStubsPreservingCache(bundle.gradeStubs);
-        if (c.trackingMode == CourseTrackingMode.full) {
-          await _db.replaceCourseFiles(c.id, bundle.files);
+        // 增量优化：任务点进度和课程资料 12 小时内已拉取过则跳过，日常刷新只更新作业与考试
+        final staleExtras = forceFull ||
+            c.lastSyncedAt == null ||
+            now.difference(c.lastSyncedAt!).inHours >= 12;
+        final shouldFetchExtras =
+            c.trackingMode == CourseTrackingMode.full && staleExtras;
+
+        try {
+          final bundle = await _chaoxing.syncCourse(
+            course: c,
+            cookieHeader: cookie,
+            fetchTaskPoints: shouldFetchExtras,
+            fetchFiles: shouldFetchExtras,
+            onAudit: _recordAudit,
+          );
+          await _db.updateCourse(bundle.course);
+          await _db.upsertTasksPreservingFlags(bundle.tasks);
+          await _db.upsertGradeStubsPreservingCache(bundle.gradeStubs);
+          if (shouldFetchExtras) {
+            await _db.replaceCourseFiles(c.id, bundle.files);
+          }
+        } on SessionExpiredException {
+          rethrow;
+        } on RiskControlException {
+          rethrow;
+        } catch (_) {
+          // 单门课程网络波动不影响其余课程继续同步
+          failedCourses++;
         }
       }
 
       await _reloadFromDb();
-      statusBanner = activeCourses.isEmpty
-          ? '学习通同步完成（0 门课程，可在「工具」页同步日志核对登录的 uid/fid 是否为绑课账号）'
-          : '学习通同步完成（${activeCourses.length} 门课程）';
+      if (activeCourses.isEmpty) {
+        statusBanner = '学习通同步完成（0 门课程，可在「工具」页同步日志核对账号）';
+      } else if (failedCourses > 0) {
+        statusBanner =
+            '学习通同步完成（${activeCourses.length - failedCourses}/${activeCourses.length} 门成功，失败课程下次自动重试）';
+      } else {
+        statusBanner = '学习通同步完成（${activeCourses.length} 门课程）';
+      }
     } on SessionExpiredException catch (e) {
       lastError = e.message;
       hasChaoxingSession = false;
@@ -452,9 +488,9 @@ class AppController extends ChangeNotifier {
       notifyListeners();
     }
 
-    // 同步完课程后自动顺手拉取尚未缓存分数的「已完成」作业（仅拉新出分条目，已缓存 0 请求）
+    // 不阻塞主刷新提示：后台静默补齐未缓存分数的「已完成」作业
     if (hasChaoxingSession && lastError == null) {
-      await fetchMissingGrades(maxBatch: 25, completedOnly: true);
+      unawaited(fetchMissingGrades(maxBatch: 15, completedOnly: true));
     }
   }
 

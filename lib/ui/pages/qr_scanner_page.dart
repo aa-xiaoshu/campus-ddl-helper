@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/theme.dart';
 import '../../services/qr_router_service.dart';
+import '../widgets/app_toast.dart';
 import 'webview_launcher_page.dart';
 
 /// 课堂二维码安全识别与官方跳转页（不代签、不造假，仅识别平台并快速直达官方端）。
@@ -38,9 +39,7 @@ class _QrScannerPageState extends State<QrScannerPage> {
     if (d.platform == QrPlatform.plainText) {
       await Clipboard.setData(ClipboardData(text: d.rawContent));
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已复制二维码内容到剪贴板')),
-      );
+      showAppToast(context, '已复制二维码内容');
       return;
     }
 

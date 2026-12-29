@@ -42,7 +42,7 @@ class _HttpGetResult {
 /// - 遇 403/429/验证码页立即触发熔断保护并记录本地只读审计日志。
 class ChaoxingAdapter implements LearningPlatformAdapter {
   ChaoxingAdapter({Duration? requestInterval})
-      : _requestInterval = requestInterval ?? const Duration(milliseconds: 550);
+      : _requestInterval = requestInterval ?? const Duration(milliseconds: 220);
 
   static const String desktopUa =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -53,6 +53,24 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
 
   final Duration _requestInterval;
   DateTime? _circuitBreakerUntil;
+  HttpClient? _sharedClient;
+
+  /// 复用 Keep-Alive 长连接，避免每次请求重新做 TCP/TLS 握手，显著提速并降低断连率
+  HttpClient _getClient() {
+    _sharedClient ??= HttpClient()
+      ..connectionTimeout = const Duration(seconds: 10)
+      ..idleTimeout = const Duration(seconds: 20)
+      ..maxConnectionsPerHost = 4
+      ..autoUncompress = true;
+    return _sharedClient!;
+  }
+
+  void _resetClient() {
+    try {
+      _sharedClient?.close(force: true);
+    } catch (_) {}
+    _sharedClient = null;
+  }
 
   @override
   String get platformId => 'chaoxing';
@@ -100,69 +118,87 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
   }) async {
     _ensureNotTripped();
 
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 15)
-      ..autoUncompress = true;
+    Object? lastTransientError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final client = _getClient();
+      try {
+        var currentUri = uri;
+        var currentReferer = referer;
 
-    try {
-      var currentUri = uri;
-      var currentReferer = referer;
-
-      for (var hops = 0; hops < 6; hops++) {
-        final req = await client.getUrl(currentUri);
-        req.followRedirects = false;
-        req.headers.set(HttpHeaders.userAgentHeader, userAgent);
-        req.headers.set(HttpHeaders.refererHeader, currentReferer);
-        req.headers.set(HttpHeaders.acceptLanguageHeader, 'zh-CN,zh;q=0.9');
-        if (cookies.isNotEmpty) {
-          req.headers.set(HttpHeaders.cookieHeader, _serializeCookieMap(cookies));
-        }
-
-        final resp = await req.close().timeout(const Duration(seconds: 15));
-        for (final c in resp.cookies) {
-          if (c.value.isNotEmpty) {
-            cookies[c.name] = c.value;
+        for (var hops = 0; hops < 6; hops++) {
+          final req = await client.getUrl(currentUri);
+          req.followRedirects = false;
+          req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+          req.headers.set(HttpHeaders.refererHeader, currentReferer);
+          req.headers.set(HttpHeaders.acceptLanguageHeader, 'zh-CN,zh;q=0.9');
+          req.headers.set(HttpHeaders.connectionHeader, 'keep-alive');
+          if (cookies.isNotEmpty) {
+            req.headers
+                .set(HttpHeaders.cookieHeader, _serializeCookieMap(cookies));
           }
+
+          final resp = await req.close().timeout(const Duration(seconds: 12));
+          for (final c in resp.cookies) {
+            if (c.value.isNotEmpty) {
+              cookies[c.name] = c.value;
+            }
+          }
+
+          final status = resp.statusCode;
+          if ((status == 301 ||
+                  status == 302 ||
+                  status == 303 ||
+                  status == 307) &&
+              resp.headers.value(HttpHeaders.locationHeader) != null) {
+            await resp.drain<void>();
+            final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+            currentReferer = currentUri.toString();
+            currentUri = currentUri.resolve(loc);
+            continue;
+          }
+
+          final bytes = await resp.fold<List<int>>(
+            <int>[],
+            (acc, chunk) => acc..addAll(chunk),
+          );
+          final body = utf8.decode(bytes, allowMalformed: true);
+          final result = _HttpGetResult(
+            finalUri: currentUri,
+            statusCode: status,
+            body: body,
+          );
+          _checkRiskAndAuth(result, onAudit: onAudit, summary: summary);
+          onAudit?.call(
+            AuditLogEntry(
+              timestamp: DateTime.now(),
+              platform: platformId,
+              method: 'GET',
+              endpoint: '${currentUri.host}${currentUri.path}',
+              statusCode: status,
+              summary: summary.isEmpty ? '查询成功' : summary,
+            ),
+          );
+          return result;
         }
 
-        final status = resp.statusCode;
-        if ((status == 301 || status == 302 || status == 303 || status == 307) &&
-            resp.headers.value(HttpHeaders.locationHeader) != null) {
-          await resp.drain<void>();
-          final loc = resp.headers.value(HttpHeaders.locationHeader)!;
-          currentReferer = currentUri.toString();
-          currentUri = currentUri.resolve(loc);
+        throw const HttpException('重定向次数过多，已停止请求');
+      } on RiskControlException {
+        rethrow;
+      } on SessionExpiredException {
+        rethrow;
+      } catch (e) {
+        // 仅对网络超时/连接重置自动重建长连接并重试 1 次
+        lastTransientError = e;
+        _resetClient();
+        if (attempt == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 350));
           continue;
         }
-
-        final bytes = await resp.fold<List<int>>(
-          <int>[],
-          (acc, chunk) => acc..addAll(chunk),
-        );
-        final body = utf8.decode(bytes, allowMalformed: true);
-        final result = _HttpGetResult(
-          finalUri: currentUri,
-          statusCode: status,
-          body: body,
-        );
-        _checkRiskAndAuth(result, onAudit: onAudit, summary: summary);
-        onAudit?.call(
-          AuditLogEntry(
-            timestamp: DateTime.now(),
-            platform: platformId,
-            method: 'GET',
-            endpoint: '${currentUri.host}${currentUri.path}',
-            statusCode: status,
-            summary: summary.isEmpty ? '只读查询成功' : summary,
-          ),
-        );
-        return result;
+        rethrow;
       }
-
-      throw const HttpException('重定向次数过多，已停止请求');
-    } finally {
-      client.close(force: true);
     }
+
+    throw lastTransientError ?? const HttpException('网络请求失败');
   }
 
   void _checkRiskAndAuth(

@@ -6,6 +6,7 @@ import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/chinese_notice_parser.dart';
 import '../../services/offline_ocr_service.dart';
+import 'app_toast.dart';
 
 class AddTaskSheet extends StatefulWidget {
   const AddTaskSheet({super.key, required this.controller});
@@ -90,9 +91,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   Future<void> _saveManual() async {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先填写标题')),
-      );
+      showAppToast(context, '请先填写标题');
       return;
     }
     await widget.controller.addManualTask(
@@ -177,9 +176,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     final count = await widget.controller.importDrafts(selected, source: source);
     if (!mounted) return;
     Navigator.pop(context);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已添加 $count 条待办到看板')),
-    );
+    showAppToast(context, '已添加 $count 条待办到看板');
   }
 
   @override

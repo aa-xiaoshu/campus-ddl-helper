@@ -234,6 +234,13 @@ class ChineseNoticeParser {
       courseName = _inferTableCourseName(cleanTitle);
     }
 
+    final conciseNote = _buildConciseNote(
+      text: text,
+      title: cleanTitle,
+      courseName: courseName,
+      fromTableRow: fromTableRow,
+    );
+
     return ParsedTaskDraft(
       title: cleanTitle,
       kind: kind,
@@ -241,7 +248,7 @@ class ChineseNoticeParser {
       deadline: deadline,
       location: location,
       seatNumber: seat,
-      note: text.length > cleanTitle.length + 6 ? text : null,
+      note: conciseNote,
     );
   }
 
@@ -707,17 +714,146 @@ class ChineseNoticeParser {
       RegExp(r'(?:考场|考试地点|地点|教室|座位号?|座号|校区)\s*[:：]?\s*(?=\s|$)'),
       ' ',
     );
+
+    // 去掉微信/QQ/钉钉群通知常见寒暄与客套废话，保留重点
+    cleaned = cleaned.replaceAll(RegExp(r'@(?:所有人|全体成员|全体同学)\s*'), ' ');
+    cleaned = cleaned.replaceAll(
+      RegExp(
+        r'(?:各位同学|同学们|大家)(?:大家好|早上好|下午好|晚上好|好|注意|请注意|辛苦)?[！!，,：:\s]*',
+      ),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'(?:【?(?:紧急通知|重要通知|温馨提示|作业提醒|考试提醒|通知|提醒)】?\s*[:：]?)'),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(
+        r'(?:本周|这周|下周)?(?:周|星期)[一二三四五六日天](?:上午|早上|中午|下午|晚上|晚)?(?:上课前|前|之前|截止)?',
+      ),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'(?:今天|今晚|明天|明晚|后天|大后天)(?:上午|早上|中午|下午|晚上|晚)?(?:\d{1,2}点半?|[一二两三四五六七八九十]{1,3}点半?)?(?:前|之前|截止)?'),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'(?:请大家|请各位|请务必|请及时|请按时|请注意|请记得|务必|记得|不要忘记|别忘了)'),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'[，,。；;！!]?\s*(?:逾期.*|过期不候.*|请互相转告.*|互相转告.*|收到请回复.*|谢谢(?:大家|配合)?.*)$'),
+      '',
+    );
     cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
+
+    // 当清洗后仍较长（> 20 字）时，主动提炼核心任务短语作为精炼标题
+    if (cleaned.length > 20) {
+      final focused = _extractFocusedPhrase(cleaned, courseName: courseName);
+      if (focused != null && focused.isNotEmpty) {
+        return focused;
+      }
+    }
+
+    // 清理首尾标点
+    cleaned = cleaned.replaceAll(RegExp(r'^[，,。；;：:！!、\s把将在到]+'), '');
+    cleaned = cleaned.replaceAll(RegExp(r'[，,。；;：:！!、\s]+$'), '');
 
     if (cleaned.isEmpty) {
       if (courseName != null) {
         return kind == TaskKind.exam ? '$courseName 考试' : '$courseName 待办';
       }
-      return text.length > 28 ? '${text.substring(0, 28)}…' : text;
+      return text.length > 22 ? '${text.substring(0, 22)}…' : text;
     }
-    if (cleaned.length > 36) {
-      return '${cleaned.substring(0, 36)}…';
+    if (cleaned.length > 24) {
+      return '${cleaned.substring(0, 24)}…';
     }
     return cleaned;
+  }
+
+  /// 从长通知中抽取精炼核心任务词（6~18 字），避免整段群通知塞进标题
+  static String? _extractFocusedPhrase(String text, {String? courseName}) {
+    final noParens = text.replaceAll(RegExp(r'[\(（][^\)）]{2,30}[\)）]'), '');
+
+    final actionObj = RegExp(
+      r'(?:提交|上交|交|完成|上传|填报|参加|进行)\s*(?:一下)?\s*([^，,。；;！!？?]{2,20}?(?:期末考试|期中考试|实验报告|课程论文|课程设计|大作业|小测|测验|作业|论文|PPT|汇报|答辩|问卷|机考|笔试|打卡|报告|材料|考试))',
+    ).firstMatch(noParens);
+    if (actionObj != null) {
+      var phrase = actionObj.group(1)!.trim();
+      phrase = phrase.replaceAll(RegExp(r'^[把将]'), '').trim();
+      if (courseName != null) {
+        phrase = phrase.replaceAll('《$courseName》', '').trim();
+      }
+      if (phrase.length >= 2 && phrase.length <= 22) {
+        return phrase;
+      }
+    }
+
+    final nounHit = RegExp(
+      r'((?:第[一二三四五六七八九十\d]+[章讲次节周]?)?[^\s，,。；;！!？?把将请到在]{0,12}(?:期末考试|期中考试|实验报告|课程论文|课程设计|大作业|小测|测验|作业|论文|答辩|汇报|问卷|机考|笔试))',
+    ).firstMatch(noParens);
+    if (nounHit != null) {
+      var phrase = nounHit.group(1)!.trim();
+      if (courseName != null) {
+        phrase = phrase.replaceAll('《$courseName》', '').trim();
+      }
+      if (phrase.length >= 2 && phrase.length <= 22) {
+        return phrase;
+      }
+    }
+
+    return null;
+  }
+
+  /// 从冗长通知中提炼要点备注（提交方式、文件格式/命名、开闭卷等），控制在 45 字以内
+  static String? _buildConciseNote({
+    required String text,
+    required String title,
+    required String? courseName,
+    required bool fromTableRow,
+  }) {
+    if (fromTableRow) return null;
+    final points = <String>[];
+
+    // 1. 提交渠道
+    final channelMatch = RegExp(
+      r'(?:提交到|上交到|交到|上传至|上传到|发到|发至|交至)\s*([^\s，,。；;！!]{2,14})',
+    ).firstMatch(text);
+    if (channelMatch != null) {
+      points.add('交至${channelMatch.group(1)}');
+    } else if (text.contains('纸质版')) {
+      points.add('纸质版');
+    }
+
+    // 2. 格式 / 命名要求
+    final formatMatch = RegExp(
+      r'(?:PDF|Word|zip|压缩包|学号[\+＋\-_]?姓名|姓名[\+＋\-_]?学号)',
+      caseSensitive: false,
+    ).allMatches(text);
+    for (final m in formatMatch) {
+      final token = m.group(0)!.trim();
+      if (!points.any((p) => p.toLowerCase() == token.toLowerCase())) {
+        points.add(token);
+      }
+    }
+
+    // 3. 考试形式
+    for (final kw in const ['开卷', '闭卷', '半开卷', '可带计算器', '带学生证', '带一卡通']) {
+      if (text.contains(kw)) points.add(kw);
+    }
+
+    if (points.isNotEmpty) {
+      final joined = points.take(4).join(' · ');
+      return joined.length > 48 ? '${joined.substring(0, 48)}…' : joined;
+    }
+
+    // 若未命中结构化要点且原文明显比标题长，只保留去除寒暄后的短摘录
+    if (text.length <= title.length + 8) return null;
+    var shortRaw = text
+        .replaceAll(RegExp(r'@(?:所有人|全体成员|全体同学)\s*'), '')
+        .replaceAll(RegExp(r'^(?:各位同学|同学们)(?:大家好|好|注意)?[！!，,：\s]*'), '')
+        .trim();
+    if (shortRaw == title || shortRaw.isEmpty) return null;
+    return shortRaw.length > 48 ? '${shortRaw.substring(0, 48)}…' : shortRaw;
   }
 }

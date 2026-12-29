@@ -7,6 +7,7 @@ import '../../adapters/zhihuishu/zhihuishu_parser.dart';
 import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../widgets/app_toast.dart';
 
 /// 知到 / 智慧树官方网页持久化门户 + 用户主动触发「提取本页可视课程与 DDL」。
 /// 严禁触碰 AES 私有加密接口，仅在用户手动点击时读取屏幕已渲染的可见文本并弹窗预览确认。
@@ -88,13 +89,7 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
       if (snapshot.courses.isEmpty &&
           snapshot.drafts.isEmpty &&
           snapshot.grades.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              '当前页面未识别到课程进度、截止时间或成绩，请先登录并进入「我的课程」「翻转课」或「作业/考试」列表页再试。',
-            ),
-          ),
-        );
+        showAppToast(context, '当前页面未识别到课程或待办，请进入课程/作业页再试。');
         return;
       }
 
@@ -104,8 +99,9 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
         builder: (_) => _ZhihuishuImportSheet(
           snapshot: snapshot,
           onConfirm: () async {
-            final hasImportable =
-                snapshot.courses.isNotEmpty || snapshot.drafts.isNotEmpty;
+            final hasImportable = snapshot.courses.isNotEmpty ||
+                snapshot.drafts.isNotEmpty ||
+                snapshot.grades.isNotEmpty;
             if (!hasImportable) {
               Navigator.pop(context);
               return;
@@ -113,24 +109,16 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
             final res = await widget.controller.importZhihuishuSnapshot(snapshot);
             if (!mounted) return;
             Navigator.pop(context);
-            final gradeHint = snapshot.grades.isNotEmpty
-                ? '（同时预览 ${snapshot.grades.length} 条本页成绩/提交状态）'
-                : '';
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(
-                  '已从当前页导入 ${res.coursesImported} 门知到课程、${res.tasksImported} 条作业/考试 DDL$gradeHint',
-                ),
-              ),
+            showAppToast(
+              context,
+              '已导入 ${res.coursesImported} 门课程、${res.tasksImported} 条待办',
             );
           },
         ),
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('提取失败：$e')),
-      );
+      showAppToast(context, '提取失败：$e');
     } finally {
       if (mounted) setState(() => _extracting = false);
     }

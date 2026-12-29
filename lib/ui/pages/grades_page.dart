@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/models/grade_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
 import 'webview_launcher_page.dart';
 
@@ -116,14 +117,11 @@ class _GradesPageState extends State<GradesPage> {
                     : () async {
                         final count = await controller.fetchMissingGrades();
                         if (!context.mounted) return;
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              count > 0
-                                  ? '已拉取并本地缓存 $count 条作业分数与批语'
-                                  : '当前展示的作业分数均已缓存（可点单条右侧菜单重新核对）',
-                            ),
-                          ),
+                        showAppToast(
+                          context,
+                          count > 0
+                              ? '已更新 $count 条作业分数与批语'
+                              : '当前作业分数均已同步',
                         );
                       },
                 icon: controller.isLoadingGrades

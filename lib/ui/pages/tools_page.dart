@@ -5,6 +5,7 @@ import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
 import '../../core/brand.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../widgets/app_toast.dart';
 import 'chaoxing_login_page.dart';
 import 'qr_scanner_page.dart';
 import 'yuketang_login_page.dart';
@@ -100,11 +101,7 @@ class ToolsPage extends StatelessWidget {
                         final count = await controller.exportAndShareIcs();
                         if (!context.mounted) return;
                         if (count == 0) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('当前没有带截止时间的未完成待办可导出'),
-                            ),
-                          );
+                          showAppToast(context, '当前没有带截止时间的未完成待办可导出');
                         }
                       },
                     ),
@@ -170,9 +167,18 @@ class ToolsPage extends StatelessWidget {
                               onPressed: controller.isSyncing
                                   ? null
                                   : () => controller.syncChaoxing(),
-                              child: const Text('立即同步'),
+                              child: const Text('快速同步'),
                             ),
-                            const SizedBox(width: 10),
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: controller.isSyncing
+                                  ? null
+                                  : () => controller.syncChaoxing(
+                                        forceFull: true,
+                                      ),
+                              child: const Text('全量刷新'),
+                            ),
+                            const SizedBox(width: 8),
                             TextButton(
                               onPressed: controller.disconnectChaoxing,
                               child: const Text(
