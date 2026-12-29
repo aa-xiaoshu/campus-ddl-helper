@@ -1,4 +1,4 @@
-# 学务聚合看板（暂定代号 CampusDDL）
+# 高校 DDL 助手（Campus DDL Helper）
 
 面向中国高校大学生的**本地只读**多平台作业 DDL、考试安排、章节任务点进度与已交作业批阅分数聚合 App（Android 优先，Flutter 构建）。
 

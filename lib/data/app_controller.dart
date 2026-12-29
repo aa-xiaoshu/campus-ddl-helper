@@ -603,7 +603,7 @@ class AppController extends ChangeNotifier {
     await file.writeAsString(icsContent);
     await Share.shareXFiles(
       [XFile(file.path, mimeType: 'text/calendar')],
-      subject: '学务看板 DDL 与考试日历',
+      subject: '高校 DDL 助手 · 作业与考试日历',
     );
     return targets.length;
   }
