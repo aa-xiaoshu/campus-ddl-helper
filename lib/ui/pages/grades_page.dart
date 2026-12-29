@@ -407,10 +407,17 @@ class _GradeCardState extends State<_GradeCard> {
   _ScoreTier _resolveTier(GradeItem item) {
     if (item.score == null &&
         (item.ratingLabel == null || item.ratingLabel!.trim().isEmpty)) {
+      if (item.statusLabel.contains('待批')) {
+        return const _ScoreTier(
+          label: '待批阅',
+          fg: AppPalette.urgencyAmber,
+          bg: AppPalette.urgencyAmberSoft,
+        );
+      }
       return const _ScoreTier(
-        label: '待批阅',
-        fg: AppPalette.urgencyAmber,
-        bg: AppPalette.urgencyAmberSoft,
+        label: '已批阅',
+        fg: AppPalette.cobaltBrand,
+        bg: AppPalette.cobaltSoft,
       );
     }
     if (item.score != null) {
@@ -482,8 +489,13 @@ class _GradeCardState extends State<_GradeCard> {
         item.teacherComment != null && item.teacherComment!.trim().isNotEmpty;
 
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: (item.score == null && item.ratingLabel == null)
+            ? widget.onRefresh
+            : widget.onOpenOfficial,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 4, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -618,6 +630,7 @@ class _GradeCardState extends State<_GradeCard> {
             ],
           ],
         ),
+      ),
       ),
     );
   }

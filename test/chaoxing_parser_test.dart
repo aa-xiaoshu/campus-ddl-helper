@@ -195,6 +195,57 @@ void main() {
       expect(parsed.teacherComment, contains('莱布尼茨公式展开正确'));
     });
 
+    test('marks ended Chaoxing homeworks as 已结束 and parses DOM score selectors', () {
+      final now = DateTime(2026, 12, 29, 21, 0);
+      const listHtml = '''
+      <div class="bottomList">
+        <ul>
+          <li data="/mooc-ans/mooc2/work/task?workId=101" onclick="goTask(this);">
+            <div class="tag work-icon icon-zy-g"></div>
+            <div class="right-content">
+              <p class="overHidden2 fl">期中归档</p>
+              <p class="status fl">未交</p>
+            </div>
+          </li>
+          <li data="/mooc-ans/mooc2/work/task?workId=102" onclick="goTask(this);">
+            <div class="tag work-icon icon-zy-g"></div>
+            <div class="right-content">
+              <p class="overHidden2 fl">作业20261217</p>
+              <p class="status fl">已完成</p>
+            </div>
+          </li>
+        </ul>
+      </div>
+      ''';
+      final res = ChaoxingParser.parseWorkOrExamList(
+        html: listHtml,
+        course: sampleCourse,
+        kind: TaskKind.assignment,
+        now: now,
+      );
+      expect(res.tasks[0].status, TaskStatus.expired);
+      expect(res.tasks[0].countdownText(now), '已结束（未交）');
+      expect(res.tasks[0].urgencyAt(now), UrgencyBucket.ended);
+      expect(res.tasks[1].countdownText(now), '已结束');
+      expect(res.tasks[1].urgencyAt(now), UrgencyBucket.ended);
+
+      final stub = res.gradeStubs.first;
+      const viewHtml = '''
+      <html><body>
+        <div class="mark_score">92.5</div>
+        <div>满分: 100 作答时间: 2026-12-17 22:25 至 2026-12-23 20:00</div>
+      </body></html>
+      ''';
+      final graded = ChaoxingParser.parseGradeDetail(
+        html: viewHtml,
+        stub: stub,
+        now: now,
+      );
+      expect(graded.score, 92.5);
+      expect(graded.fullScore, 100);
+      expect(graded.statusLabel, '已出分');
+    });
+
     test('parses task point progress and deduplicates course files by dataId', () {
       const chapHtml = '<div>已完成任务点: <span class="num">6</span>/9</div>';
       final prog = ChaoxingParser.parseTaskPointProgress(chapHtml);

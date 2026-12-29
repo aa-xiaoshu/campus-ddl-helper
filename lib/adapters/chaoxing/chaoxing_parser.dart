@@ -260,9 +260,30 @@ class ChaoxingParser {
       if (rawTitle.isEmpty) continue;
 
       final statusText = (statusEl?.text ?? '').trim();
-      final status = _mapStatus(statusText);
+      var status = _mapStatus(statusText);
       final rawTimeText = (timeEl?.text ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
       final deadline = parseCountdownOrDate(rawTimeText, now);
+      final isGreyClosedIcon = li.innerHtml.contains('icon-zy-g') ||
+          li.innerHtml.contains('icon-ks-g');
+
+      String? deadlineLabel;
+      if (rawTimeText.isNotEmpty) {
+        deadlineLabel = rawTimeText;
+      } else if (deadline == null) {
+        // 学习通 mooc2 列表页：进行中的限时作业一定会显示「剩余…」，
+        // 没有 div.time 且已结束/已完成/已过期/灰标未交的条目均属于已结束作业
+        if (status == TaskStatus.completed) {
+          deadlineLabel = '已结束';
+        } else if (status == TaskStatus.expired) {
+          deadlineLabel = '已结束';
+        } else if (status == TaskStatus.submitted) {
+          deadlineLabel = '已结束 · 待批阅';
+        } else if (status == TaskStatus.pending &&
+            (isGreyClosedIcon || statusText.contains('未交'))) {
+          status = TaskStatus.expired;
+          deadlineLabel = '已结束（未交）';
+        }
+      }
 
       final dataUrl = (li.attributes['data'] ?? '').trim();
       final resolvedUrl = _resolveChaoxingUrl(dataUrl);
@@ -287,7 +308,7 @@ class ChaoxingParser {
           courseId: course.id,
           courseName: course.name,
           deadline: deadline,
-          deadlineLabel: rawTimeText.isEmpty ? null : rawTimeText,
+          deadlineLabel: deadlineLabel,
           externalUrl: resolvedUrl,
           rawAnswerId: answerId,
           updatedAt: now,
@@ -338,24 +359,57 @@ class ChaoxingParser {
     }
 
     double? score;
-    // 优先匹配紧跟在「作答时间」后的总分，其次匹配「我的答案：XX 分」或独立「XX 分」
-    final totalScoreMatch = RegExp(
-      r'作答时间\s*[:：][^分]{4,40}?\s(\d+(?:\.\d+)?)\s*分',
-    ).firstMatch(plain);
-    if (totalScoreMatch != null) {
-      score = double.tryParse(totalScoreMatch.group(1)!);
-    } else {
-      final fallbackScore = RegExp(r'(?:最终成绩|得分|我的答案)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分')
-          .firstMatch(plain);
+    // 1. 优先从超星详情页专属分数 DOM 元素读取（避免正文中其它数字干扰）
+    const scoreSelectors = [
+      '.mark_score',
+      '.scoreNum',
+      '.score_num',
+      '.finalScore',
+      '.stuScore',
+      '.totalScore',
+      '.resultNum',
+      'span.num',
+    ];
+    for (final sel in scoreSelectors) {
+      final el = doc.querySelector(sel);
+      if (el == null) continue;
+      final numMatch = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(el.text);
+      if (numMatch != null) {
+        score = double.tryParse(numMatch.group(1)!);
+        if (score != null) break;
+      }
+    }
+
+    // 2. 文本兜底：支持带完整年份的作答时间（窗口放宽至 120 字符）及常见分数标签
+    if (score == null) {
+      final totalScoreMatch = RegExp(
+        r'作答时间\s*[:：][^分]{4,120}?\s(\d+(?:\.\d+)?)\s*分',
+      ).firstMatch(plain);
+      if (totalScoreMatch != null) {
+        score = double.tryParse(totalScoreMatch.group(1)!);
+      }
+    }
+    if (score == null) {
+      final fallbackScore = RegExp(
+        r'(?:最终成绩|作业成绩|总分|得分|成绩|我的答案)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分',
+      ).firstMatch(plain);
       if (fallbackScore != null) {
         score = double.tryParse(fallbackScore.group(1)!);
+      }
+    }
+    if (score == null) {
+      final afterFull = RegExp(
+        r'满分\s*[:：]\s*\d+(?:\.\d+)?[^分]{0,120}?\s(\d+(?:\.\d+)?)\s*分',
+      ).firstMatch(plain);
+      if (afterFull != null) {
+        score = double.tryParse(afterFull.group(1)!);
       }
     }
 
     // 兼容等级制评分（优/良/中/及格/不及格 或 A/A-/B+/B/C/D）
     String? ratingLabel;
     final ratingMatch = RegExp(
-      r'(?:评级|等级|成绩等级)\s*[:：]?\s*([A-F][+-]?|优秀|良好|中等|及格|不及格|优|良|中|差)',
+      r'(?:评级|等级|成绩等级|最终成绩)\s*[:：]?\s*([A-F][+-]?|优秀|良好|中等|及格|不及格|优|良|中|差)',
     ).firstMatch(plain);
     if (ratingMatch != null) {
       ratingLabel = ratingMatch.group(1)?.trim();

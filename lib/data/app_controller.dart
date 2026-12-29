@@ -435,7 +435,7 @@ class AppController extends ChangeNotifier {
 
       await _reloadFromDb();
       statusBanner = activeCourses.isEmpty
-          ? '学习通同步完成（0 门课程，可在「工具」页审计日志核对登录的 uid/fid 是否为绑课账号）'
+          ? '学习通同步完成（0 门课程，可在「工具」页同步日志核对登录的 uid/fid 是否为绑课账号）'
           : '学习通同步完成（${activeCourses.length} 门课程）';
     } on SessionExpiredException catch (e) {
       lastError = e.message;
@@ -450,6 +450,11 @@ class AppController extends ChangeNotifier {
     } finally {
       isSyncing = false;
       notifyListeners();
+    }
+
+    // 同步完课程后自动顺手拉取尚未缓存分数的「已完成」作业（仅拉新出分条目，已缓存 0 请求）
+    if (hasChaoxingSession && lastError == null) {
+      await fetchMissingGrades(maxBatch: 25, completedOnly: true);
     }
   }
 
@@ -522,8 +527,11 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 按需拉取尚未缓存分数的已交作业详情（每次最多低频拉取 6 条，已缓存条目 0 网络请求）
-  Future<int> fetchMissingGrades({int maxBatch = 6}) async {
+  /// 按需拉取尚未缓存分数的已交作业详情（优先拉取「已完成」条目，已缓存条目 0 网络请求）
+  Future<int> fetchMissingGrades({
+    int maxBatch = 25,
+    bool completedOnly = false,
+  }) async {
     if (isLoadingGrades) return 0;
     final cookie = await _sessionStore.readChaoxingCookie();
     if (cookie == null || cookie.isEmpty) {
@@ -532,15 +540,24 @@ class AppController extends ChangeNotifier {
       return 0;
     }
 
-    final targets = visibleGrades
+    final candidates = visibleGrades
         .where((g) =>
             g.taskId.startsWith('chaoxing:') &&
             g.score == null &&
             g.ratingLabel == null &&
             g.detailUrl != null &&
-            g.detailUrl!.isNotEmpty)
-        .take(maxBatch)
+            g.detailUrl!.isNotEmpty &&
+            (!completedOnly || !g.statusLabel.contains('待批')))
         .toList();
+
+    // 优先拉取已批阅（已完成），再核对「待批阅」条目是否已出分
+    candidates.sort((a, b) {
+      final aPending = a.statusLabel.contains('待批') ? 1 : 0;
+      final bPending = b.statusLabel.contains('待批') ? 1 : 0;
+      return aPending.compareTo(bPending);
+    });
+
+    final targets = candidates.take(maxBatch).toList();
     if (targets.isEmpty) return 0;
 
     isLoadingGrades = true;

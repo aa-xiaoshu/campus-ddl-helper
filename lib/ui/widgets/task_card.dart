@@ -43,6 +43,8 @@ class TaskCard extends StatelessWidget {
       case UrgencyBucket.thisWeek:
       case UrgencyBucket.noDeadline:
         return AppPalette.cobaltBrand;
+      case UrgencyBucket.ended:
+        return AppPalette.inkMuted;
     }
   }
 
@@ -64,6 +66,8 @@ class TaskCard extends StatelessWidget {
       case UrgencyBucket.thisWeek:
       case UrgencyBucket.noDeadline:
         return AppPalette.cobaltSoft;
+      case UrgencyBucket.ended:
+        return AppPalette.paperCanvas;
     }
   }
 

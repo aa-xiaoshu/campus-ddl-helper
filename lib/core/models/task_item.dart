@@ -60,7 +60,8 @@ enum UrgencyBucket {
   within24h('24 小时内'),
   within72h('3 天内'),
   thisWeek('本周及更晚'),
-  noDeadline('未设截止时间');
+  noDeadline('未设截止时间'),
+  ended('已结束');
 
   const UrgencyBucket(this.label);
   final String label;
@@ -108,9 +109,22 @@ class TaskItem {
 
   UrgencyBucket urgencyAt(DateTime now) {
     final due = deadline;
-    if (due == null) return UrgencyBucket.noDeadline;
+    if (due == null) {
+      if (status == TaskStatus.completed ||
+          status == TaskStatus.expired ||
+          status == TaskStatus.submitted ||
+          (deadlineLabel != null &&
+              (deadlineLabel!.contains('已结束') ||
+                  deadlineLabel!.contains('已截止') ||
+                  deadlineLabel!.contains('已过期')))) {
+        return UrgencyBucket.ended;
+      }
+      return UrgencyBucket.noDeadline;
+    }
     final diff = due.difference(now);
-    if (diff.isNegative) return UrgencyBucket.overdue;
+    if (diff.isNegative) {
+      return status.isDone ? UrgencyBucket.ended : UrgencyBucket.overdue;
+    }
     if (diff.inHours < 24) return UrgencyBucket.within24h;
     if (diff.inHours < 72) return UrgencyBucket.within72h;
     return UrgencyBucket.thisWeek;
@@ -119,12 +133,20 @@ class TaskItem {
   String countdownText(DateTime now) {
     final due = deadline;
     if (due == null) {
-      return (deadlineLabel != null && deadlineLabel!.isNotEmpty)
-          ? deadlineLabel!
-          : '未设截止时间';
+      if (deadlineLabel != null && deadlineLabel!.isNotEmpty) {
+        return deadlineLabel!;
+      }
+      if (status == TaskStatus.completed || status == TaskStatus.expired) {
+        return '已结束';
+      }
+      if (status == TaskStatus.submitted) {
+        return '已结束 · 待批阅';
+      }
+      return '未设截止时间';
     }
     final diff = due.difference(now);
     if (diff.isNegative) {
+      if (status.isDone) return '已结束';
       final ago = diff.abs();
       if (ago.inDays >= 1) return '已逾期 ${ago.inDays} 天';
       if (ago.inHours >= 1) return '已逾期 ${ago.inHours} 小时';
