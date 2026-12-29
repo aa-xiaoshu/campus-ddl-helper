@@ -5,11 +5,12 @@ import 'core/theme.dart';
 import 'data/app_controller.dart';
 import 'ui/home_shell.dart';
 
-Future<void> main() async {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final controller = AppController();
-  await controller.initialize();
+  // 先渲染首屏，再异步容错初始化本地库与会话，避免首帧前异常导致白屏闪退
   runApp(CampusDdlApp(controller: controller));
+  controller.initialize();
 }
 
 class CampusDdlApp extends StatelessWidget {

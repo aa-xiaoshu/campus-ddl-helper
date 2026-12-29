@@ -122,24 +122,29 @@ class AppController extends ChangeNotifier {
   List<GradeItem> get hiddenGrades => _grades.where((g) => g.isHidden).toList();
 
   Future<void> initialize() async {
-    final cxCookie = await _sessionStore.readChaoxingCookie();
-    hasChaoxingSession = cxCookie != null && cxCookie.isNotEmpty;
+    try {
+      final cxCookie = await _sessionStore.readChaoxingCookie();
+      hasChaoxingSession = cxCookie != null && cxCookie.isNotEmpty;
 
-    final yktCookie = await _sessionStore.readYuketangCookie();
-    hasYuketangSession = yktCookie != null && yktCookie.isNotEmpty;
-    yuketangHost = await _sessionStore.readYuketangHost();
-    _yuketang.host = yuketangHost;
+      final yktCookie = await _sessionStore.readYuketangCookie();
+      hasYuketangSession = yktCookie != null && yktCookie.isNotEmpty;
+      yuketangHost = await _sessionStore.readYuketangHost();
+      _yuketang.host = yuketangHost;
 
-    final prefs = await _db.getAllPrefs();
-    showAssignments = prefs['show_assignments'] != '0';
-    showExams = prefs['show_exams'] != '0';
-    showManualTodos = prefs['show_manual'] != '0';
-    showCompletedInAgenda = prefs['show_completed'] == '1';
-    showTaskPointBars = prefs['show_task_points'] != '0';
+      final prefs = await _db.getAllPrefs();
+      showAssignments = prefs['show_assignments'] != '0';
+      showExams = prefs['show_exams'] != '0';
+      showManualTodos = prefs['show_manual'] != '0';
+      showCompletedInAgenda = prefs['show_completed'] == '1';
+      showTaskPointBars = prefs['show_task_points'] != '0';
 
-    await _reloadFromDb();
-    isInitialized = true;
-    notifyListeners();
+      await _reloadFromDb();
+    } catch (e) {
+      lastError = '本地初始化异常（已安全降级）：$e';
+    } finally {
+      isInitialized = true;
+      notifyListeners();
+    }
   }
 
   Future<void> _reloadFromDb() async {
