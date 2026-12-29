@@ -1,0 +1,444 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+
+import '../adapters/chaoxing/chaoxing_adapter.dart';
+import '../core/models/audit_log_entry.dart';
+import '../core/models/course_file.dart';
+import '../core/models/course_item.dart';
+import '../core/models/grade_item.dart';
+import '../core/models/task_item.dart';
+import '../services/chinese_notice_parser.dart';
+import '../services/home_widget_service.dart';
+import '../services/ics_export_service.dart';
+import 'local_database.dart';
+import 'secure_session_store.dart';
+
+/// 全局状态控制器：协调本地 SQLite、Keystore Cookie、三级展示开关、学习通低频只读同步与成绩按需缓存。
+class AppController extends ChangeNotifier {
+  AppController({
+    LocalDatabase? database,
+    SecureSessionStore? sessionStore,
+    ChaoxingAdapter? chaoxingAdapter,
+  })  : _db = database ?? LocalDatabase(),
+        _sessionStore = sessionStore ?? SecureSessionStore(),
+        _chaoxing = chaoxingAdapter ?? ChaoxingAdapter();
+
+  final LocalDatabase _db;
+  final SecureSessionStore _sessionStore;
+  final ChaoxingAdapter _chaoxing;
+
+  bool isInitialized = false;
+  bool isSyncing = false;
+  bool isLoadingGrades = false;
+  bool hasChaoxingSession = false;
+  String? lastError;
+  String? statusBanner;
+
+  List<CourseItem> _courses = const [];
+  List<TaskItem> _tasks = const [];
+  List<GradeItem> _grades = const [];
+  List<AuditLogEntry> _auditLogs = const [];
+
+  // 全局模块级展示开关（持久化在 SQLite prefs）
+  bool showAssignments = true;
+  bool showExams = true;
+  bool showManualTodos = true;
+  bool showCompletedInAgenda = false;
+  bool showTaskPointBars = true;
+
+  List<CourseItem> get allCourses => _courses;
+  List<CourseItem> get visibleCourses =>
+      _courses.where((c) => c.trackingMode != CourseTrackingMode.hidden).toList();
+  List<AuditLogEntry> get auditLogs => _auditLogs;
+  bool get isCircuitBreakerOpen => _chaoxing.isCircuitBreakerOpen;
+
+  Set<String> get _hiddenCourseIds => _courses
+      .where((c) => c.trackingMode == CourseTrackingMode.hidden)
+      .map((c) => c.id)
+      .toSet();
+
+  /// 当前看板中应该展示的待办/作业/考试列表（已应用课程开关 + 分类开关 + 单条隐藏）
+  List<TaskItem> get visibleAgendaTasks {
+    final hiddenCourses = _hiddenCourseIds;
+    final list = _tasks.where((t) {
+      if (t.isHidden) return false;
+      if (t.courseId != null && hiddenCourses.contains(t.courseId)) return false;
+      if (!showCompletedInAgenda && t.status.isDone) return false;
+      switch (t.kind) {
+        case TaskKind.assignment:
+          return showAssignments;
+        case TaskKind.exam:
+          return showExams;
+        case TaskKind.manual:
+          return showManualTodos;
+      }
+    }).toList();
+
+    list.sort((a, b) {
+      if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
+      if (a.status.isDone != b.status.isDone) return a.status.isDone ? 1 : -1;
+      if (a.deadline != null && b.deadline != null) {
+        return a.deadline!.compareTo(b.deadline!);
+      }
+      if (a.deadline != null) return -1;
+      if (b.deadline != null) return 1;
+      return b.updatedAt.compareTo(a.updatedAt);
+    });
+    return list;
+  }
+
+  /// 所有被单条隐藏的任务（用于「已隐藏项目」一键恢复）
+  List<TaskItem> get hiddenTasks => _tasks.where((t) => t.isHidden).toList();
+
+  /// 「成绩与批阅」页展示的已交作业列表（遵循课程隐藏与单条隐藏）
+  List<GradeItem> get visibleGrades {
+    final hiddenCourses = _hiddenCourseIds;
+    return _grades
+        .where((g) => !g.isHidden && !hiddenCourses.contains(g.courseId))
+        .toList();
+  }
+
+  List<GradeItem> get hiddenGrades => _grades.where((g) => g.isHidden).toList();
+
+  Future<void> initialize() async {
+    final cookie = await _sessionStore.readChaoxingCookie();
+    hasChaoxingSession = cookie != null && cookie.isNotEmpty;
+
+    final prefs = await _db.getAllPrefs();
+    showAssignments = prefs['show_assignments'] != '0';
+    showExams = prefs['show_exams'] != '0';
+    showManualTodos = prefs['show_manual'] != '0';
+    showCompletedInAgenda = prefs['show_completed'] == '1';
+    showTaskPointBars = prefs['show_task_points'] != '0';
+
+    await _reloadFromDb();
+    isInitialized = true;
+    notifyListeners();
+  }
+
+  Future<void> _reloadFromDb() async {
+    _courses = await _db.getAllCourses();
+    _tasks = await _db.getAllTasks();
+    _grades = await _db.getAllGrades();
+    _auditLogs = await _db.getRecentAuditLogs();
+    await _syncWidget();
+  }
+
+  Future<void> _syncWidget() async {
+    final pending = visibleAgendaTasks.where((t) => !t.status.isDone).toList();
+    await HomeWidgetService.syncTopTasks(pending);
+  }
+
+  // -------------------- 三级展示开关控制 --------------------
+
+  Future<void> setCategoryVisibility({
+    bool? assignments,
+    bool? exams,
+    bool? manualTodos,
+    bool? completedInAgenda,
+    bool? taskPointBars,
+  }) async {
+    if (assignments != null) {
+      showAssignments = assignments;
+      await _db.setPref('show_assignments', assignments ? '1' : '0');
+    }
+    if (exams != null) {
+      showExams = exams;
+      await _db.setPref('show_exams', exams ? '1' : '0');
+    }
+    if (manualTodos != null) {
+      showManualTodos = manualTodos;
+      await _db.setPref('show_manual', manualTodos ? '1' : '0');
+    }
+    if (completedInAgenda != null) {
+      showCompletedInAgenda = completedInAgenda;
+      await _db.setPref('show_completed', completedInAgenda ? '1' : '0');
+    }
+    if (taskPointBars != null) {
+      showTaskPointBars = taskPointBars;
+      await _db.setPref('show_task_points', taskPointBars ? '1' : '0');
+    }
+    await _syncWidget();
+    notifyListeners();
+  }
+
+  Future<void> setCourseTrackingMode(
+    CourseItem course,
+    CourseTrackingMode mode,
+  ) async {
+    final updated = course.copyWith(trackingMode: mode);
+    await _db.updateCourse(updated);
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<void> setTaskHidden(TaskItem task, bool hidden) async {
+    await _db.saveTask(task.copyWith(isHidden: hidden));
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<void> setTaskPinned(TaskItem task, bool pinned) async {
+    await _db.saveTask(task.copyWith(isPinned: pinned));
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<void> toggleTaskDone(TaskItem task) async {
+    final next = task.status.isDone ? TaskStatus.pending : TaskStatus.completed;
+    await _db.saveTask(task.copyWith(status: next, updatedAt: DateTime.now()));
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<void> setGradeHidden(GradeItem grade, bool hidden) async {
+    await _db.saveGrade(grade.copyWith(isHidden: hidden));
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  // -------------------- 手动 / 文字解析 / 离线 OCR 建卡 --------------------
+
+  Future<void> addManualTask({
+    required String title,
+    required TaskKind kind,
+    required TaskSource source,
+    String? courseName,
+    DateTime? deadline,
+    String? location,
+    String? seatNumber,
+    String? note,
+  }) async {
+    final now = DateTime.now();
+    final id = 'local:${now.microsecondsSinceEpoch}_${title.hashCode.abs()}';
+    final task = TaskItem(
+      id: id,
+      title: title.trim(),
+      kind: kind,
+      source: source,
+      status: TaskStatus.pending,
+      courseName: courseName?.trim().isEmpty == true ? null : courseName?.trim(),
+      deadline: deadline,
+      location: location?.trim().isEmpty == true ? null : location?.trim(),
+      seatNumber: seatNumber?.trim().isEmpty == true ? null : seatNumber?.trim(),
+      note: note?.trim().isEmpty == true ? null : note?.trim(),
+      updatedAt: now,
+    );
+    await _db.saveTask(task);
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  Future<int> importDrafts(
+    List<ParsedTaskDraft> drafts, {
+    required TaskSource source,
+  }) async {
+    for (final d in drafts) {
+      await addManualTask(
+        title: d.title,
+        kind: d.kind,
+        source: source,
+        courseName: d.courseName,
+        deadline: d.deadline,
+        location: d.location,
+        seatNumber: d.seatNumber,
+        note: d.note,
+      );
+    }
+    return drafts.length;
+  }
+
+  Future<void> deleteLocalTask(TaskItem task) async {
+    if (!task.id.startsWith('local:')) return;
+    await _db.deleteTask(task.id);
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
+  // -------------------- 学习通会话管理与低频只读同步 --------------------
+
+  Future<void> saveChaoxingCookieAndSync(String cookie) async {
+    await _sessionStore.saveChaoxingCookie(cookie);
+    hasChaoxingSession = true;
+    lastError = null;
+    notifyListeners();
+    await syncChaoxing();
+  }
+
+  Future<void> disconnectChaoxing() async {
+    await _sessionStore.clearChaoxingCookie();
+    hasChaoxingSession = false;
+    statusBanner = '已清除本地学习通登录态';
+    notifyListeners();
+  }
+
+  Future<void> _recordAudit(AuditLogEntry entry) async {
+    await _db.insertAuditLog(entry);
+    _auditLogs = await _db.getRecentAuditLogs();
+  }
+
+  Future<void> syncChaoxing() async {
+    if (isSyncing) return;
+    final cookie = await _sessionStore.readChaoxingCookie();
+    if (cookie == null || cookie.isEmpty) {
+      lastError = '尚未连接学习通，请先在「工具」页通过官方网页登录。';
+      notifyListeners();
+      return;
+    }
+
+    isSyncing = true;
+    lastError = null;
+    statusBanner = '正在低频只读同步学习通课程…';
+    notifyListeners();
+
+    try {
+      final fetchedCourses = await _chaoxing.fetchCourses(
+        cookieHeader: cookie,
+        onAudit: _recordAudit,
+      );
+      await _db.upsertCoursesPreservingSettings(fetchedCourses);
+      _courses = await _db.getAllCourses();
+      notifyListeners();
+
+      final activeCourses = _courses
+          .where((c) =>
+              c.platform == 'chaoxing' &&
+              c.trackingMode != CourseTrackingMode.hidden)
+          .toList();
+
+      for (var i = 0; i < activeCourses.length; i++) {
+        final c = activeCourses[i];
+        statusBanner =
+            '同步中（${i + 1}/${activeCourses.length}）：${c.name}';
+        notifyListeners();
+
+        final bundle = await _chaoxing.syncCourse(
+          course: c,
+          cookieHeader: cookie,
+          fetchTaskPoints: c.trackingMode == CourseTrackingMode.full,
+          fetchFiles: c.trackingMode == CourseTrackingMode.full,
+          onAudit: _recordAudit,
+        );
+        await _db.updateCourse(bundle.course);
+        await _db.upsertTasksPreservingFlags(bundle.tasks);
+        await _db.upsertGradeStubsPreservingCache(bundle.gradeStubs);
+        if (c.trackingMode == CourseTrackingMode.full) {
+          await _db.replaceCourseFiles(c.id, bundle.files);
+        }
+      }
+
+      await _reloadFromDb();
+      statusBanner = '同步完成（${activeCourses.length} 门追踪课程）';
+    } on SessionExpiredException catch (e) {
+      lastError = e.message;
+      hasChaoxingSession = false;
+      statusBanner = null;
+    } on RiskControlException catch (e) {
+      lastError = e.message;
+      statusBanner = null;
+    } catch (e) {
+      lastError = '同步出错：$e';
+      statusBanner = null;
+    } finally {
+      isSyncing = false;
+      notifyListeners();
+    }
+  }
+
+  /// 按需拉取尚未缓存分数的已交作业详情（每次最多低频拉取 6 条，已缓存条目 0 网络请求）
+  Future<int> fetchMissingGrades({int maxBatch = 6}) async {
+    if (isLoadingGrades) return 0;
+    final cookie = await _sessionStore.readChaoxingCookie();
+    if (cookie == null || cookie.isEmpty) {
+      lastError = '请先连接学习通账号后再拉取批阅分数。';
+      notifyListeners();
+      return 0;
+    }
+
+    final targets = visibleGrades
+        .where((g) =>
+            g.score == null &&
+            g.ratingLabel == null &&
+            g.detailUrl != null &&
+            g.detailUrl!.isNotEmpty)
+        .take(maxBatch)
+        .toList();
+    if (targets.isEmpty) return 0;
+
+    isLoadingGrades = true;
+    lastError = null;
+    notifyListeners();
+
+    var updatedCount = 0;
+    try {
+      for (final stub in targets) {
+        final detail = await _chaoxing.fetchGradeDetail(
+          stub: stub,
+          cookieHeader: cookie,
+          onAudit: _recordAudit,
+        );
+        if (detail != null) {
+          await _db.saveGrade(detail);
+          updatedCount++;
+        }
+      }
+      await _reloadFromDb();
+    } on SessionExpiredException catch (e) {
+      lastError = e.message;
+      hasChaoxingSession = false;
+    } on RiskControlException catch (e) {
+      lastError = e.message;
+    } catch (e) {
+      lastError = '拉取分数失败：$e';
+    } finally {
+      isLoadingGrades = false;
+      notifyListeners();
+    }
+    return updatedCount;
+  }
+
+  Future<void> refreshSingleGrade(GradeItem item) async {
+    final cookie = await _sessionStore.readChaoxingCookie();
+    if (cookie == null || cookie.isEmpty) return;
+    isLoadingGrades = true;
+    notifyListeners();
+    try {
+      final detail = await _chaoxing.fetchGradeDetail(
+        stub: item,
+        cookieHeader: cookie,
+        onAudit: _recordAudit,
+      );
+      if (detail != null) {
+        await _db.saveGrade(detail);
+        await _reloadFromDb();
+      }
+    } finally {
+      isLoadingGrades = false;
+      notifyListeners();
+    }
+  }
+
+  Future<List<CourseFileItem>> loadCourseFiles(String courseId) =>
+      _db.getCourseFiles(courseId);
+
+  /// 导出可见待办为 .ics 日历文件并调起系统分享导入日历
+  Future<int> exportAndShareIcs() async {
+    final targets = visibleAgendaTasks
+        .where((t) => !t.status.isDone && t.deadline != null)
+        .toList();
+    if (targets.isEmpty) return 0;
+
+    final icsContent = IcsExportService.generateCalendar(targets);
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/campus_ddl_schedule.ics');
+    await file.writeAsString(icsContent);
+    await Share.shareXFiles(
+      [XFile(file.path, mimeType: 'text/calendar')],
+      subject: '学务看板 DDL 与考试日历',
+    );
+    return targets.length;
+  }
+}

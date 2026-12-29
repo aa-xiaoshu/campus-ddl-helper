@@ -1,0 +1,395 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import '../../core/models/audit_log_entry.dart';
+import '../../core/models/course_file.dart';
+import '../../core/models/course_item.dart';
+import '../../core/models/grade_item.dart';
+import '../../core/models/task_item.dart';
+import '../platform_adapter.dart';
+import 'chaoxing_parser.dart';
+
+class RiskControlException implements Exception {
+  const RiskControlException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class SessionExpiredException implements Exception {
+  const SessionExpiredException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class _HttpGetResult {
+  const _HttpGetResult({
+    required this.finalUri,
+    required this.statusCode,
+    required this.body,
+  });
+
+  final Uri finalUri;
+  final int statusCode;
+  final String body;
+}
+
+/// 超星学习通本地只读适配器。
+/// - 全程仅发送低频 GET 只读请求，严禁任何写操作（交作业、签到、刷课）；
+/// - 正确维护 .chaoxing.com CookieJar 与 302 跳转（避免 mooc1 -> mooc2-ans 丢 Cookie）；
+/// - 遇 403/429/验证码页立即触发熔断保护并记录本地只读审计日志。
+class ChaoxingAdapter implements LearningPlatformAdapter {
+  ChaoxingAdapter({Duration? requestInterval})
+      : _requestInterval = requestInterval ?? const Duration(milliseconds: 550);
+
+  static const String desktopUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  static const String mobileUa =
+      'Mozilla/5.0 (Linux; Android 14; Pixel 6) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+
+  final Duration _requestInterval;
+  DateTime? _circuitBreakerUntil;
+
+  @override
+  String get platformId => 'chaoxing';
+
+  @override
+  String get displayName => '超星学习通';
+
+  bool get isCircuitBreakerOpen =>
+      _circuitBreakerUntil != null &&
+      DateTime.now().isBefore(_circuitBreakerUntil!);
+
+  Duration? get remainingCooldown => isCircuitBreakerOpen
+      ? _circuitBreakerUntil!.difference(DateTime.now())
+      : null;
+
+  void _ensureNotTripped() {
+    if (isCircuitBreakerOpen) {
+      final mins = (remainingCooldown!.inSeconds / 60).ceil();
+      throw RiskControlException('已触发防风控熔断保护，请约 $mins 分钟后再试。');
+    }
+  }
+
+  Map<String, String> _parseCookieMap(String cookieHeader) {
+    final map = <String, String>{};
+    for (final part in cookieHeader.split(';')) {
+      final trimmed = part.trim();
+      final eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        map[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim();
+      }
+    }
+    return map;
+  }
+
+  String _serializeCookieMap(Map<String, String> cookies) =>
+      cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+
+  Future<_HttpGetResult> _safeGet({
+    required Uri uri,
+    required Map<String, String> cookies,
+    required String userAgent,
+    String referer = 'https://i.chaoxing.com/',
+    void Function(AuditLogEntry entry)? onAudit,
+    String summary = '',
+  }) async {
+    _ensureNotTripped();
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..autoUncompress = true;
+
+    try {
+      var currentUri = uri;
+      var currentReferer = referer;
+
+      for (var hops = 0; hops < 6; hops++) {
+        final req = await client.getUrl(currentUri);
+        req.followRedirects = false;
+        req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+        req.headers.set(HttpHeaders.refererHeader, currentReferer);
+        req.headers.set(HttpHeaders.acceptLanguageHeader, 'zh-CN,zh;q=0.9');
+        if (cookies.isNotEmpty) {
+          req.headers.set(HttpHeaders.cookieHeader, _serializeCookieMap(cookies));
+        }
+
+        final resp = await req.close().timeout(const Duration(seconds: 15));
+        for (final c in resp.cookies) {
+          if (c.value.isNotEmpty) {
+            cookies[c.name] = c.value;
+          }
+        }
+
+        final status = resp.statusCode;
+        if ((status == 301 || status == 302 || status == 303 || status == 307) &&
+            resp.headers.value(HttpHeaders.locationHeader) != null) {
+          await resp.drain<void>();
+          final loc = resp.headers.value(HttpHeaders.locationHeader)!;
+          currentReferer = currentUri.toString();
+          currentUri = currentUri.resolve(loc);
+          continue;
+        }
+
+        final bytes = await resp.fold<List<int>>(
+          <int>[],
+          (acc, chunk) => acc..addAll(chunk),
+        );
+        final body = utf8.decode(bytes, allowMalformed: true);
+        final result = _HttpGetResult(
+          finalUri: currentUri,
+          statusCode: status,
+          body: body,
+        );
+        _checkRiskAndAuth(result, onAudit: onAudit, summary: summary);
+        onAudit?.call(
+          AuditLogEntry(
+            timestamp: DateTime.now(),
+            platform: platformId,
+            method: 'GET',
+            endpoint: '${currentUri.host}${currentUri.path}',
+            statusCode: status,
+            summary: summary.isEmpty ? '只读查询成功' : summary,
+          ),
+        );
+        return result;
+      }
+
+      throw const HttpException('重定向次数过多，已停止请求');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  void _checkRiskAndAuth(
+    _HttpGetResult res, {
+    void Function(AuditLogEntry entry)? onAudit,
+    required String summary,
+  }) {
+    final url = res.finalUri.toString();
+    final isRisk = res.statusCode == 403 ||
+        res.statusCode == 429 ||
+        url.contains('antispiderShowVerify') ||
+        res.body.contains('访问过于频繁');
+
+    if (isRisk) {
+      _circuitBreakerUntil = DateTime.now().add(const Duration(minutes: 15));
+      onAudit?.call(
+        AuditLogEntry(
+          timestamp: DateTime.now(),
+          platform: platformId,
+          method: 'GET',
+          endpoint: '${res.finalUri.host}${res.finalUri.path}',
+          statusCode: res.statusCode,
+          summary: '触发防风控/限流，已自动熔断暂停 15 分钟',
+          trippedCircuitBreaker: true,
+        ),
+      );
+      throw RiskControlException('触发学习通风控/限流（HTTP ${res.statusCode}），已自动熔断停止。');
+    }
+
+    final isExpired = url.contains('passport2.chaoxing.com/login') ||
+        url.contains('passport2.chaoxing.com/mlogin') ||
+        res.body.contains('<title>用户登录');
+    if (isExpired) {
+      throw const SessionExpiredException('学习通登录状态已失效，请重新在官方登录页登录。');
+    }
+  }
+
+  @override
+  Future<List<CourseItem>> fetchCourses({
+    required String cookieHeader,
+    void Function(AuditLogEntry entry)? onAudit,
+  }) async {
+    final cookies = _parseCookieMap(cookieHeader);
+    final res = await _safeGet(
+      uri: Uri.parse(
+        'https://mooc1-api.chaoxing.com/mycourse/backclazzdata?view=json&getTchClazzType=1&mcode=',
+      ),
+      cookies: cookies,
+      userAgent: mobileUa,
+      onAudit: onAudit,
+      summary: '拉取课程列表',
+    );
+    return ChaoxingParser.parseCourseList(res.body, now: DateTime.now());
+  }
+
+  @override
+  Future<CourseSyncBundle> syncCourse({
+    required CourseItem course,
+    required String cookieHeader,
+    required bool fetchTaskPoints,
+    required bool fetchFiles,
+    void Function(AuditLogEntry entry)? onAudit,
+  }) async {
+    final cookies = _parseCookieMap(cookieHeader);
+    final now = DateTime.now();
+
+    // 1. 一次访问课程壳页，同时拿到 enc / openc / workEnc / examEnc
+    final midRes = await _safeGet(
+      uri: Uri.https('mooc1.chaoxing.com', '/visit/stucoursemiddle', {
+        'courseid': course.courseId,
+        'clazzid': course.clazzId,
+        'cpi': course.cpi,
+        'ismooc2': '1',
+        'v': '2',
+      }),
+      cookies: cookies,
+      userAgent: desktopUa,
+      onAudit: onAudit,
+      summary: '读取课程入口令牌（${course.name}）',
+    );
+    final tokens = ChaoxingParser.parseCourseTokens(midRes.body);
+
+    final tasks = <TaskItem>[];
+    final gradeStubs = <GradeItem>[];
+
+    // 2. 作业列表（单页直接含倒计时 DDL）
+    if (tokens.workEnc.isNotEmpty) {
+      await Future<void>.delayed(_requestInterval);
+      final workRes = await _safeGet(
+        uri: Uri.https('mooc1.chaoxing.com', '/mooc2/work/list', {
+          'courseId': course.courseId,
+          'classId': course.clazzId,
+          'cpi': course.cpi,
+          'ut': 's',
+          'enc': tokens.workEnc,
+        }),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: midRes.finalUri.toString(),
+        onAudit: onAudit,
+        summary: '拉取作业与 DDL（${course.name}）',
+      );
+      final parsed = ChaoxingParser.parseWorkOrExamList(
+        html: workRes.body,
+        course: course,
+        kind: TaskKind.assignment,
+        now: now,
+      );
+      tasks.addAll(parsed.tasks);
+      gradeStubs.addAll(parsed.gradeStubs);
+    }
+
+    // 3. 在线考试列表
+    if (tokens.examEnc.isNotEmpty) {
+      await Future<void>.delayed(_requestInterval);
+      final examRes = await _safeGet(
+        uri: Uri.https('mooc1.chaoxing.com', '/mooc2/exam/list', {
+          'courseId': course.courseId,
+          'classId': course.clazzId,
+          'cpi': course.cpi,
+          'ut': 's',
+          'enc': tokens.examEnc,
+        }),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: midRes.finalUri.toString(),
+        onAudit: onAudit,
+        summary: '拉取课程考试（${course.name}）',
+      );
+      final parsedExams = ChaoxingParser.parseWorkOrExamList(
+        html: examRes.body,
+        course: course,
+        kind: TaskKind.exam,
+        now: now,
+      );
+      tasks.addAll(parsedExams.tasks);
+    }
+
+    // 4. 任务点完成进度（仅「完整追踪」课程拉取）
+    var updatedCourse = course.copyWith(lastSyncedAt: now);
+    if (fetchTaskPoints && tokens.enc.isNotEmpty && tokens.openc.isNotEmpty) {
+      await Future<void>.delayed(_requestInterval);
+      final chapRes = await _safeGet(
+        uri: Uri.https(
+          'mooc2-ans.chaoxing.com',
+          '/mooc2-ans/mycourse/studentcourse',
+          {
+            'courseid': course.courseId,
+            'clazzid': course.clazzId,
+            'cpi': course.cpi,
+            'enc': tokens.enc,
+            'openc': tokens.openc,
+            'fromMiddle': '1',
+            'ut': 's',
+            't': '${now.millisecondsSinceEpoch}',
+          },
+        ),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: midRes.finalUri.toString(),
+        onAudit: onAudit,
+        summary: '拉取任务点进度（${course.name}）',
+      );
+      final progress = ChaoxingParser.parseTaskPointProgress(chapRes.body);
+      if (progress != null) {
+        updatedCourse = updatedCourse.copyWith(
+          completedTasks: progress.completed,
+          totalTasks: progress.total,
+        );
+      }
+    }
+
+    // 5. 课程资料根目录文件
+    var files = <CourseFileItem>[];
+    if (fetchFiles) {
+      await Future<void>.delayed(_requestInterval);
+      final fileRes = await _safeGet(
+        uri: Uri.https(
+          'mooc2-ans.chaoxing.com',
+          '/mooc2-ans/coursedata/stu-datalist',
+          {
+            'courseid': course.courseId,
+            'clazzid': course.clazzId,
+            'cpi': course.cpi,
+            'ut': 's',
+          },
+        ),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: midRes.finalUri.toString(),
+        onAudit: onAudit,
+        summary: '拉取课程资料目录（${course.name}）',
+      );
+      files = ChaoxingParser.parseCourseFiles(html: fileRes.body, course: course);
+    }
+
+    return CourseSyncBundle(
+      course: updatedCourse,
+      tasks: tasks,
+      files: files,
+      gradeStubs: gradeStubs,
+    );
+  }
+
+  @override
+  Future<GradeItem?> fetchGradeDetail({
+    required GradeItem stub,
+    required String cookieHeader,
+    void Function(AuditLogEntry entry)? onAudit,
+  }) async {
+    final url = stub.detailUrl;
+    if (url == null || url.isEmpty) return null;
+
+    final cookies = _parseCookieMap(cookieHeader);
+    await Future<void>.delayed(_requestInterval);
+    final res = await _safeGet(
+      uri: Uri.parse(url),
+      cookies: cookies,
+      userAgent: desktopUa,
+      referer: 'https://mooc1.chaoxing.com/',
+      onAudit: onAudit,
+      summary: '按需读取已交作业批阅与分数（${stub.title}）',
+    );
+    return ChaoxingParser.parseGradeDetail(
+      html: res.body,
+      stub: stub,
+      now: DateTime.now(),
+    );
+  }
+}
