@@ -12,6 +12,7 @@ class TaskCard extends StatelessWidget {
     required this.onTogglePin,
     required this.onToggleDone,
     this.onOpenExternal,
+    this.onOpenAttachment,
     this.onDeleteLocal,
     this.onEditLocal,
   });
@@ -22,6 +23,7 @@ class TaskCard extends StatelessWidget {
   final VoidCallback onTogglePin;
   final VoidCallback onToggleDone;
   final VoidCallback? onOpenExternal;
+  final VoidCallback? onOpenAttachment;
   final VoidCallback? onDeleteLocal;
   final VoidCallback? onEditLocal;
 
@@ -254,6 +256,56 @@ class TaskCard extends StatelessWidget {
                           ),
                         ),
                       ],
+                      if (task.hasAttachment) ...[
+                        const SizedBox(height: 7),
+                        InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: onOpenAttachment,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppPalette.cobaltSoft,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: AppPalette.cobaltBrand
+                                    .withValues(alpha: 0.28),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.attach_file_rounded,
+                                  size: 14,
+                                  color: AppPalette.cobaltBrand,
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    task.attachmentName!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppPalette.cobaltBrand,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                const Icon(
+                                  Icons.open_in_new_rounded,
+                                  size: 12.5,
+                                  color: AppPalette.cobaltBrand,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -283,12 +335,26 @@ class TaskCard extends StatelessWidget {
                       case 'open':
                         onOpenExternal?.call();
                         break;
+                      case 'attachment':
+                        onOpenAttachment?.call();
+                        break;
                       case 'delete':
                         onDeleteLocal?.call();
                         break;
                     }
                   },
                   itemBuilder: (context) => [
+                    if (task.hasAttachment && onOpenAttachment != null)
+                      const PopupMenuItem(
+                        value: 'attachment',
+                        child: Row(
+                          children: [
+                            Icon(Icons.attach_file_rounded, size: 18),
+                            SizedBox(width: 8),
+                            Text('打开附件文件'),
+                          ],
+                        ),
+                      ),
                     if (isLocal && onEditLocal != null)
                       const PopupMenuItem(
                         value: 'edit',

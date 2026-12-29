@@ -73,13 +73,38 @@ void main() {
       expect(drafts.first.note, isNull);
     });
 
-    test('智谱免费预设默认提供官方免费视觉模型与官网控制台链接', () {
+    test('智谱免费预设默认升级为新一代免费视觉模型 GLM-4.6V-Flash', () {
       final zhipu = CloudAiService.presetById('zhipu_free');
       expect(zhipu.supportsVision, isTrue);
-      expect(zhipu.visionModel, 'glm-4v-flash');
+      expect(zhipu.visionModel, 'glm-4.6v-flash');
       expect(zhipu.textModel, 'glm-4-flash');
       expect(zhipu.consoleUrl, startsWith('https://bigmodel.cn/'));
       expect(zhipu.tutorialSteps.length, 3);
+    });
+
+    test('繁转简与乱码清洗会把高频学术繁体字和替换符净化为标准简体中文', () {
+      const messy = '計算機網絡實驗報告\uFFFD~~~請於週五前繳交';
+      final cleaned = AiNoticeExtractor.normalizeSimplifiedAndClean(messy);
+      expect(cleaned, '计算机网络实验报告 请于周五前缴交');
+
+      const tradJson = '''
+      [
+        {
+          "title": "數學分析期末考試",
+          "kind": "exam",
+          "course": "數學分析",
+          "deadline": "2027-01-08 09:00",
+          "location": "江安一教A座302號",
+          "note": "開卷考試，帶紙質筆記"
+        }
+      ]
+      ''';
+      final drafts = AiNoticeExtractor.parseAiResponseToDrafts(tradJson, now: refNow);
+      expect(drafts.length, 1);
+      expect(drafts.first.title, '数学分析期末考试');
+      expect(drafts.first.courseName, '数学分析');
+      expect(drafts.first.location, '江安一教A座302号');
+      expect(drafts.first.note, '开卷考试，带纸质笔记');
     });
   });
 }

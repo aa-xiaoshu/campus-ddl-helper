@@ -83,6 +83,8 @@ class TaskItem {
     this.note,
     this.externalUrl,
     this.rawAnswerId,
+    this.attachmentPath,
+    this.attachmentName,
     this.isPinned = false,
     this.isHidden = false,
     required this.updatedAt,
@@ -103,9 +105,17 @@ class TaskItem {
   final String? note;
   final String? externalUrl;
   final String? rawAnswerId;
+  final String? attachmentPath;
+  final String? attachmentName;
   final bool isPinned;
   final bool isHidden;
   final DateTime updatedAt;
+
+  bool get hasAttachment =>
+      attachmentPath != null &&
+      attachmentPath!.trim().isNotEmpty &&
+      attachmentName != null &&
+      attachmentName!.trim().isNotEmpty;
 
   UrgencyBucket urgencyAt(DateTime now) {
     final due = deadline;
@@ -179,6 +189,9 @@ class TaskItem {
     String? note,
     String? externalUrl,
     String? rawAnswerId,
+    String? attachmentPath,
+    String? attachmentName,
+    bool clearAttachment = false,
     bool? isPinned,
     bool? isHidden,
     DateTime? updatedAt,
@@ -198,6 +211,10 @@ class TaskItem {
       note: note ?? this.note,
       externalUrl: externalUrl ?? this.externalUrl,
       rawAnswerId: rawAnswerId ?? this.rawAnswerId,
+      attachmentPath:
+          clearAttachment ? null : (attachmentPath ?? this.attachmentPath),
+      attachmentName:
+          clearAttachment ? null : (attachmentName ?? this.attachmentName),
       isPinned: isPinned ?? this.isPinned,
       isHidden: isHidden ?? this.isHidden,
       updatedAt: updatedAt ?? this.updatedAt,
@@ -219,6 +236,8 @@ class TaskItem {
         'note': note,
         'external_url': externalUrl,
         'raw_answer_id': rawAnswerId,
+        'attachment_path': attachmentPath,
+        'attachment_name': attachmentName,
         'is_pinned': isPinned ? 1 : 0,
         'is_hidden': isHidden ? 1 : 0,
         'updated_at_ms': updatedAt.millisecondsSinceEpoch,
@@ -242,6 +261,8 @@ class TaskItem {
       note: map['note'] as String?,
       externalUrl: map['external_url'] as String?,
       rawAnswerId: map['raw_answer_id'] as String?,
+      attachmentPath: map['attachment_path'] as String?,
+      attachmentName: map['attachment_name'] as String?,
       isPinned: (map['is_pinned'] as int? ?? 0) == 1,
       isHidden: (map['is_hidden'] as int? ?? 0) == 1,
       updatedAt: updMs != null

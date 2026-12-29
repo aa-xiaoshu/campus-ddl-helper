@@ -17,6 +17,7 @@ import '../services/chinese_notice_parser.dart';
 import '../services/cloud_ai_service.dart';
 import '../services/home_widget_service.dart';
 import '../services/ics_export_service.dart';
+import '../services/local_attachment_service.dart';
 import 'local_database.dart';
 import 'secure_session_store.dart';
 
@@ -163,6 +164,12 @@ class AppController extends ChangeNotifier {
       final savedKey = await _sessionStore.readCloudAiKey();
       hasCloudAiKey = savedKey != null && savedKey.isNotEmpty;
 
+      // 升级到 v2 总分校准规则时，自动清一次旧版可能误读单题分的缓存，下次拉取自动校准
+      if (prefs['chaoxing_grade_parser_ver'] != '2') {
+        await _db.clearChaoxingCachedScores();
+        await _db.setPref('chaoxing_grade_parser_ver', '2');
+      }
+
       await _reloadFromDb();
     } catch (e) {
       lastError = '本地初始化异常（已安全降级）：$e';
@@ -264,6 +271,8 @@ class AppController extends ChangeNotifier {
     String? location,
     String? seatNumber,
     String? note,
+    String? attachmentPath,
+    String? attachmentName,
   }) async {
     final now = DateTime.now();
     final id = 'local:${now.microsecondsSinceEpoch}_${title.hashCode.abs()}';
@@ -278,6 +287,10 @@ class AppController extends ChangeNotifier {
       location: location?.trim().isEmpty == true ? null : location?.trim(),
       seatNumber: seatNumber?.trim().isEmpty == true ? null : seatNumber?.trim(),
       note: note?.trim().isEmpty == true ? null : note?.trim(),
+      attachmentPath:
+          attachmentPath?.trim().isEmpty == true ? null : attachmentPath?.trim(),
+      attachmentName:
+          attachmentName?.trim().isEmpty == true ? null : attachmentName?.trim(),
       updatedAt: now,
     );
     await _db.saveTask(task);
@@ -288,6 +301,8 @@ class AppController extends ChangeNotifier {
   Future<int> importDrafts(
     List<ParsedTaskDraft> drafts, {
     required TaskSource source,
+    String? attachmentPath,
+    String? attachmentName,
   }) async {
     for (final d in drafts) {
       await addManualTask(
@@ -299,6 +314,8 @@ class AppController extends ChangeNotifier {
         location: d.location,
         seatNumber: d.seatNumber,
         note: d.note,
+        attachmentPath: attachmentPath,
+        attachmentName: attachmentName,
       );
     }
     return drafts.length;
@@ -342,8 +359,18 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  Future<void> updateLocalTask(TaskItem updated) async {
+    if (!updated.id.startsWith('local:')) return;
+    await _db.saveTask(updated.copyWith(updatedAt: DateTime.now()));
+    await _reloadFromDb();
+    notifyListeners();
+  }
+
   Future<void> deleteLocalTask(TaskItem task) async {
     if (!task.id.startsWith('local:')) return;
+    await LocalAttachmentService.deleteAttachmentFileIfPrivate(
+      task.attachmentPath,
+    );
     await _db.deleteTask(task.id);
     await _reloadFromDb();
     notifyListeners();

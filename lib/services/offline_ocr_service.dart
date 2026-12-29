@@ -1,5 +1,6 @@
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
+import 'ai_notice_extractor.dart';
 import 'chinese_notice_parser.dart';
 
 class OfflineOcrResult {
@@ -29,7 +30,9 @@ class OfflineOcrService {
       final blocks = <OcrTextBlock>[];
       for (final block in recognized.blocks) {
         for (final line in block.lines) {
-          final cleanedText = line.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          final cleanedText = AiNoticeExtractor.normalizeSimplifiedAndClean(
+            line.text.replaceAll(RegExp(r'\s+'), ' '),
+          );
           if (cleanedText.isEmpty) continue;
 
           final box = line.boundingBox;

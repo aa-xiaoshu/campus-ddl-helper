@@ -359,50 +359,102 @@ class ChaoxingParser {
     }
 
     double? score;
-    // 1. 优先从超星详情页专属分数 DOM 元素读取（避免正文中其它数字干扰）
-    const scoreSelectors = [
-      '.mark_score',
-      '.scoreNum',
-      '.score_num',
-      '.finalScore',
-      '.stuScore',
-      '.totalScore',
-      '.resultNum',
-      'span.num',
-    ];
-    for (final sel in scoreSelectors) {
-      final el = doc.querySelector(sel);
-      if (el == null) continue;
-      final numMatch = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(el.text);
-      if (numMatch != null) {
-        score = double.tryParse(numMatch.group(1)!);
+
+    // 截取「作业总览头部」纯文本（在第一大题/第一小题/我的答案之前），彻底隔离单题分值与单题得分干扰
+    final bodyBoundary = RegExp(
+      r'(?:^|\s)(?:一[.、]|1\.\s*[\(（]|我的答案\s*[:：]|正确答案\s*[:：])',
+    ).firstMatch(plain);
+    final headerPlain =
+        bodyBoundary != null ? plain.substring(0, bodyBoundary.start) : plain;
+
+    bool isValidTotalScore(double? v) {
+      if (v == null || v < 0) return false;
+      if (fullScore != null && fullScore > 0 && v > fullScore) return false;
+      return true;
+    }
+
+    // 1. 最准确来源：超星头部「作答时间: ... 至 ... 80 分」（实测多题作业下此处始终是整份作业总分）
+    final totalAfterTime = RegExp(
+      r'作答时间\s*[:：]\s*(?:\d{4}-)?\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s*至\s*(?:\d{4}-)?\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}\s+(\d+(?:\.\d+)?)\s*分',
+    ).firstMatch(headerPlain);
+    if (totalAfterTime != null) {
+      final candidate = double.tryParse(totalAfterTime.group(1)!);
+      if (isValidTotalScore(candidate)) {
+        score = candidate;
+      }
+    }
+
+    // 2. 仅从「非题目容器」的顶部总分 DOM 节点读取（跳过 .questionLi/.mark_item/.TiMu 内的单题 .mark_score）
+    if (score == null) {
+      bool isInsideQuestionBlock(dynamic node) {
+        var cur = node.parent;
+        while (cur != null) {
+          final cls = (cur.attributes['class'] ?? '').toString();
+          if (cls.contains('questionLi') ||
+              cls.contains('mark_item') ||
+              cls.contains('TiMu') ||
+              cls.contains('mark_answer') ||
+              cls.contains('stem_answer')) {
+            return true;
+          }
+          cur = cur.parent;
+        }
+        return false;
+      }
+
+      const headerScoreSelectors = [
+        '.resultNum',
+        '.finalScore',
+        '.stuScore',
+        '.scoreNum',
+        '.score_num',
+        '.mark_title .num',
+        '.infoHead .num',
+        '.totalScore',
+        '.mark_score',
+      ];
+      for (final sel in headerScoreSelectors) {
+        final candidates = doc.querySelectorAll(sel);
+        for (final el in candidates) {
+          if (isInsideQuestionBlock(el)) continue;
+          final numMatch = RegExp(r'(\d+(?:\.\d+)?)').firstMatch(el.text);
+          if (numMatch == null) continue;
+          final candidate = double.tryParse(numMatch.group(1)!);
+          if (isValidTotalScore(candidate)) {
+            score = candidate;
+            break;
+          }
+        }
         if (score != null) break;
       }
     }
 
-    // 2. 文本兜底：支持带完整年份的作答时间（窗口放宽至 120 字符）及常见分数标签
+    // 3. 头部文本兜底（严格限定在 headerPlain，绝不读取单题的「我的答案：50分」或单题「得分：50分」）
     if (score == null) {
       final totalScoreMatch = RegExp(
         r'作答时间\s*[:：][^分]{4,120}?\s(\d+(?:\.\d+)?)\s*分',
-      ).firstMatch(plain);
+      ).firstMatch(headerPlain);
       if (totalScoreMatch != null) {
-        score = double.tryParse(totalScoreMatch.group(1)!);
+        final candidate = double.tryParse(totalScoreMatch.group(1)!);
+        if (isValidTotalScore(candidate)) score = candidate;
       }
     }
     if (score == null) {
       final fallbackScore = RegExp(
-        r'(?:最终成绩|作业成绩|总分|得分|成绩|我的答案)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分',
-      ).firstMatch(plain);
+        r'(?:最终成绩|作业成绩|总成绩|总得分|总分|成绩)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分',
+      ).firstMatch(headerPlain);
       if (fallbackScore != null) {
-        score = double.tryParse(fallbackScore.group(1)!);
+        final candidate = double.tryParse(fallbackScore.group(1)!);
+        if (isValidTotalScore(candidate)) score = candidate;
       }
     }
     if (score == null) {
       final afterFull = RegExp(
         r'满分\s*[:：]\s*\d+(?:\.\d+)?[^分]{0,120}?\s(\d+(?:\.\d+)?)\s*分',
-      ).firstMatch(plain);
+      ).firstMatch(headerPlain);
       if (afterFull != null) {
-        score = double.tryParse(afterFull.group(1)!);
+        final candidate = double.tryParse(afterFull.group(1)!);
+        if (isValidTotalScore(candidate)) score = candidate;
       }
     }
 

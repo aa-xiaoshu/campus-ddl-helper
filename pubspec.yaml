@@ -1,7 +1,7 @@
 name: campus_ddl
 description: 本地只读的大学生多平台作业 DDL、考试安排、任务点进度与成绩批阅聚合看板（Android 优先）。
 publish_to: 'none'
-version: 0.1.5+6
+version: 0.1.6+7
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -16,6 +16,7 @@ dependencies:
   path_provider: ^2.1.5
   flutter_secure_storage: ^9.2.2
   webview_flutter: ^4.10.0
+  webview_flutter_android: ^4.10.0
   google_mlkit_text_recognition: ^0.15.0
   image_picker: ^1.1.2
   mobile_scanner: ^6.0.2

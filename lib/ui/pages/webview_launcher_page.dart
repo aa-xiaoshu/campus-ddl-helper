@@ -3,14 +3,15 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 import '../../core/theme.dart';
 import '../widgets/app_toast.dart';
 
 /// 官方页面安全承接页：所有写操作（交作业、签到、下载资料、查看批阅详情）都在官方原页面由本人手动完成。
-/// - 默认开启「手机排版」模式：自动注入移动端 viewport 与响应式重排样式，解决学习通等桌面网页
-///   在手机上出现超宽页面、需要反复双指缩放拖动的痛点；
-/// - 保留弹窗与富文本答题框完整可用，同时支持一键切换「原版视图（自动缩放到屏宽）」。
+/// - 开启 Android 原生 `setUseWideViewPort(true)`，彻底解决 `webview_flutter` 默认忽略 viewport 导致的页面裁切与异常放大；
+/// - 默认「整页适配」模式按页面真实宽度完整缩放进手机屏宽，100% 显示全且支持双指平滑放大；
+/// - 同时提供「手机排版」单栏阅读模式（基于 computedStyle 重排，绝不 overflow-x: hidden 裁切内容），右上角一键切换。
 class WebViewLauncherPage extends StatefulWidget {
   const WebViewLauncherPage({
     super.key,
@@ -28,39 +29,40 @@ class WebViewLauncherPage extends StatefulWidget {
 class _WebViewLauncherPageState extends State<WebViewLauncherPage> {
   late final WebViewController _webCtrl;
   double _progress = 0;
-  bool _mobileFitMode = true;
+
+  /// false = 原生整页完整适配（默认，保证 100% 内容完整可见不裁切，无需自己缩小）；
+  /// true  = 单栏手机重排阅读模式（字号更大，适合纯文字题目与批语阅读）。
+  bool _mobileReflowMode = false;
   bool _canGoBack = false;
   Timer? _delayedReflowTimer;
 
   static const String _mobileReflowCss = r'''
 html, body {
-  max-width: 100vw !important;
-  min-width: 0 !important;
   width: 100% !important;
-  overflow-x: hidden !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
   box-sizing: border-box !important;
   margin: 0 !important;
   padding: 0 !important;
   -webkit-text-size-adjust: 100% !important;
 }
 body {
-  padding: 10px 12px 44px 12px !important;
+  padding: 10px 12px 48px 12px !important;
   font-size: 15px !important;
   line-height: 1.6 !important;
   word-break: break-word !important;
   background: #f7f8fa !important;
 }
-/* 隐藏桌面端冗余顶部导航栏，保留核心题目/成绩/提交区域 */
-.subNav, .topNav, .header_box, .header, .nav_top, .breadCrumb {
+.subNav, .topNav, .header_box, .nav_top, .breadCrumb {
   display: none !important;
 }
-/* 解除桌面端固定宽容器与左右双栏浮动，适配手机单栏阅读与作答 */
-.fanyaPage, .fanya_left, .fanya_right, .mark_table, .mark_item, .mark_title,
-.mark_name, .mark_answer, .mark_score, .mark_fill, .mark_key, .padBom50,
-.padTop20, .ceyan_name, .TiMu, .Zy_TItle, .questionLi, .stem_answer,
-.answerCard, .topicNumber, .topicNumber_list, .mark_right, .left, .right,
-.main, .main_content, .content, .container, .wrap, .wrapper, .box,
-.py_detail, .stu_work, .work_box, .exam_box, .edu-container {
+.fanyaPage, .fanya_left, .fanya_right, .fanyaMarking, .fanyaMarking_left,
+.fanyaMarking_right, .marking_content, .detailsHead, .mark_table, .mark_item,
+.mark_title, .mark_name, .mark_answer, .mark_score, .mark_fill, .mark_key,
+.padBom50, .padBom20, .padTop20, .ceyan_name, .TiMu, .Zy_TItle, .questionLi,
+.stem_answer, .answerCard, .topicNumber, .topicNumber_list, .mark_right,
+.whiteDiv, .borderBom, .left, .right, .main, .main_content, .content,
+.container, .wrap, .wrapper, .py_detail, .stu_work, .work_box, .exam_box {
   width: 100% !important;
   max-width: 100% !important;
   min-width: 0 !important;
@@ -73,14 +75,6 @@ body {
   margin-right: 0 !important;
   box-sizing: border-box !important;
 }
-.mark_table, .mark_item, .questionLi, .TiMu, .answerCard {
-  background: #ffffff !important;
-  border-radius: 10px !important;
-  padding: 12px !important;
-  margin-bottom: 10px !important;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04) !important;
-}
-/* 保护图片、表格、公式与富文本编辑器不超出屏幕，不破坏 iframe 编辑器高度 */
 img, video, canvas, svg {
   max-width: 100% !important;
   height: auto !important;
@@ -103,14 +97,6 @@ pre, code {
   word-break: break-word !important;
   max-width: 100% !important;
 }
-/* 优化提交/保存/操作按钮在手机上的触控面积 */
-.jb_btn, .jb_btn_92, .jb_btn_104, .btnBlue, .btn_submit, .submitBtn {
-  min-height: 38px !important;
-  line-height: 38px !important;
-  padding: 0 16px !important;
-  border-radius: 8px !important;
-  font-size: 14px !important;
-}
 ''';
 
   @override
@@ -128,15 +114,21 @@ pre, code {
           onPageFinished: (_) {
             _syncCanGoBack();
             _applyLayoutMode();
-            // 兼容异步 AJAX 渲染的题目与批阅区域，延迟补跑一次重排
             _delayedReflowTimer?.cancel();
-            _delayedReflowTimer = Timer(const Duration(milliseconds: 450), () {
+            _delayedReflowTimer = Timer(const Duration(milliseconds: 500), () {
               if (mounted) _applyLayoutMode();
             });
           },
         ),
-      )
-      ..loadRequest(Uri.parse(widget.url));
+      );
+
+    // 关键修复：Android WebView 默认关闭 useWideViewPort，开启后才能真正按整页宽完整缩放，绝不裁切右侧内容
+    final platform = _webCtrl.platform;
+    if (platform is AndroidWebViewController) {
+      unawaited(platform.setUseWideViewPort(true));
+    }
+
+    _webCtrl.loadRequest(Uri.parse(widget.url));
   }
 
   @override
@@ -156,14 +148,68 @@ pre, code {
 
   Future<void> _applyLayoutMode() async {
     try {
-      if (_mobileFitMode) {
+      if (_mobileReflowMode) {
         await _injectMobileReflow();
       } else {
-        await _restoreDesktopAutoFit();
+        await _applyFullPageOverviewFit();
       }
     } catch (_) {}
   }
 
+  /// 默认模式：原生整页宽适配（不破坏原页面任何按钮/表格/编辑器，自动把整页完整缩放到屏宽）
+  Future<void> _applyFullPageOverviewFit() async {
+    const js = r'''
+(function() {
+  try {
+    if (window.__cddObserver) {
+      window.__cddObserver.disconnect();
+      window.__cddObserver = null;
+    }
+    var styleEl = document.getElementById('campus-ddl-mobile-fit');
+    if (styleEl && styleEl.parentNode) {
+      styleEl.parentNode.removeChild(styleEl);
+    }
+    var touched = document.querySelectorAll('[data-cdd-reflow="1"]');
+    for (var i = 0; i < touched.length; i++) {
+      var el = touched[i];
+      el.style.removeProperty('width');
+      el.style.removeProperty('max-width');
+      el.style.removeProperty('min-width');
+      el.style.removeProperty('float');
+      el.style.removeProperty('position');
+      el.style.removeProperty('left');
+      el.style.removeProperty('right');
+      el.style.removeProperty('margin-left');
+      el.style.removeProperty('margin-right');
+      delete el.dataset.cddReflow;
+    }
+    // 测量真实桌面内容宽度（含超星固定宽容器），交给 Android useWideViewPort + loadWithOverviewMode 完整缩放到屏宽
+    var maxW = Math.max(
+      document.documentElement.scrollWidth || 0,
+      document.body ? document.body.scrollWidth : 0
+    );
+    var head = document.head || document.documentElement;
+    var vp = document.querySelector('meta[name="viewport"]');
+    if (!vp) {
+      vp = document.createElement('meta');
+      vp.name = 'viewport';
+      head.appendChild(vp);
+    }
+    if (maxW > 520) {
+      var screenW = Math.max(window.screen ? window.screen.width : 360, 360);
+      var targetW = Math.min(Math.max(maxW + 16, 980), 1400);
+      var initScale = Math.min(1.0, Math.max(0.25, screenW / targetW));
+      vp.content = 'width=' + targetW + ', initial-scale=' + initScale.toFixed(3) + ', minimum-scale=0.2, maximum-scale=4.0, user-scalable=yes';
+    } else {
+      vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=4.0, user-scalable=yes';
+    }
+  } catch (e) {}
+})();
+''';
+    await _webCtrl.runJavaScript(js);
+  }
+
+  /// 可选模式：基于 computedStyle 的手机单栏重排（绝不设置 overflow-x: hidden 裁切任何内容）
   Future<void> _injectMobileReflow() async {
     final escapedCss = _mobileReflowCss
         .replaceAll(r'\', r'\\')
@@ -191,65 +237,60 @@ pre, code {
     }
     styleEl.textContent = `$escapedCss`;
 
-    // 针对内联写死超宽像素（width > 屏幕宽）的桌面容器做温和收敛，跳过弹窗遮罩层
-    var vw = Math.max(window.innerWidth || 360, 320);
-    var nodes = document.querySelectorAll('div, section, article, main, form');
-    for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
-      var cls = (el.className || '').toString().toLowerCase();
-      if (cls.indexOf('pop') >= 0 || cls.indexOf('mask') >= 0 || cls.indexOf('modal') >= 0 || cls.indexOf('dialog') >= 0 || cls.indexOf('layer') >= 0) {
-        continue;
-      }
-      var inlineW = el.style && el.style.width ? parseInt(el.style.width, 10) : 0;
-      var inlineMinW = el.style && el.style.minWidth ? parseInt(el.style.minWidth, 10) : 0;
-      if (inlineW > vw) {
-        el.dataset.cddOrigWidth = el.style.width;
-        el.style.width = '100%';
-        el.style.maxWidth = '100%';
-      }
-      if (inlineMinW > vw) {
-        el.dataset.cddOrigMinWidth = el.style.minWidth;
-        el.style.minWidth = '0';
-      }
-    }
-  } catch (e) {}
-})();
-''';
-    await _webCtrl.runJavaScript(js);
-  }
+    function reflowPass() {
+      var vw = Math.max(window.innerWidth || 360, 320);
+      var nodes = document.querySelectorAll('div, section, article, main, aside, header, form, ul');
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var cls = (el.className || '').toString().toLowerCase();
+        if (cls.indexOf('pop') >= 0 || cls.indexOf('mask') >= 0 || cls.indexOf('modal') >= 0 || cls.indexOf('dialog') >= 0 || cls.indexOf('layer') >= 0) {
+          continue;
+        }
+        var cs = window.getComputedStyle(el);
+        if (!cs) continue;
+        var rect = el.getBoundingClientRect();
+        var compMinW = parseFloat(cs.minWidth) || 0;
+        var compLeft = parseFloat(cs.left) || 0;
+        var compML = parseFloat(cs.marginLeft) || 0;
+        var compMR = parseFloat(cs.marginRight) || 0;
 
-  Future<void> _restoreDesktopAutoFit() async {
-    const js = r'''
-(function() {
-  try {
-    var styleEl = document.getElementById('campus-ddl-mobile-fit');
-    if (styleEl && styleEl.parentNode) {
-      styleEl.parentNode.removeChild(styleEl);
-    }
-    var restored = document.querySelectorAll('[data-cdd-orig-width], [data-cdd-orig-min-width]');
-    for (var i = 0; i < restored.length; i++) {
-      var el = restored[i];
-      if (el.dataset.cddOrigWidth) {
-        el.style.width = el.dataset.cddOrigWidth;
-        delete el.dataset.cddOrigWidth;
+        if (rect.width > vw + 4 || compMinW > vw) {
+          el.dataset.cddReflow = '1';
+          el.style.setProperty('width', '100%', 'important');
+          el.style.setProperty('max-width', '100%', 'important');
+          el.style.setProperty('min-width', '0', 'important');
+        }
+        if (cs.float && cs.float !== 'none') {
+          el.dataset.cddReflow = '1';
+          el.style.setProperty('float', 'none', 'important');
+        }
+        if ((cs.position === 'fixed' || cs.position === 'absolute') && (compLeft > vw * 0.35 || rect.right > vw + 8)) {
+          el.dataset.cddReflow = '1';
+          el.style.setProperty('position', 'static', 'important');
+          el.style.setProperty('left', 'auto', 'important');
+          el.style.setProperty('right', 'auto', 'important');
+          el.style.setProperty('width', '100%', 'important');
+        }
+        if (compML > 32) {
+          el.dataset.cddReflow = '1';
+          el.style.setProperty('margin-left', '0', 'important');
+        }
+        if (compMR > 32) {
+          el.dataset.cddReflow = '1';
+          el.style.setProperty('margin-right', '0', 'important');
+        }
       }
-      if (el.dataset.cddOrigMinWidth) {
-        el.style.minWidth = el.dataset.cddOrigMinWidth;
-        delete el.dataset.cddOrigMinWidth;
-      }
     }
-    // 切回原版时自动按整页宽度缩放，避免显示超大的局部裁切画面
-    var sw = Math.max(document.documentElement.scrollWidth || 0, document.body ? document.body.scrollWidth : 0, 1000);
-    var screenW = Math.max(window.screen ? window.screen.width : 360, 360);
-    var scale = Math.min(1.0, Math.max(0.28, (screenW / sw)));
-    var head = document.head || document.documentElement;
-    var vp = document.querySelector('meta[name="viewport"]');
-    if (!vp) {
-      vp = document.createElement('meta');
-      vp.name = 'viewport';
-      head.appendChild(vp);
+
+    reflowPass();
+    if (!window.__cddObserver && document.body) {
+      var timer = null;
+      window.__cddObserver = new MutationObserver(function() {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(reflowPass, 220);
+      });
+      window.__cddObserver.observe(document.body, { childList: true, subtree: true });
     }
-    vp.content = 'width=' + sw + ', initial-scale=' + scale.toFixed(3) + ', minimum-scale=0.2, maximum-scale=3.0, user-scalable=yes';
   } catch (e) {}
 })();
 ''';
@@ -257,12 +298,14 @@ pre, code {
   }
 
   Future<void> _toggleLayoutMode() async {
-    setState(() => _mobileFitMode = !_mobileFitMode);
+    setState(() => _mobileReflowMode = !_mobileReflowMode);
     await _applyLayoutMode();
     if (!mounted) return;
     showAppToast(
       context,
-      _mobileFitMode ? '已切换为手机自适应排版' : '已切换为原版视图（已自动缩放适配屏宽）',
+      _mobileReflowMode
+          ? '已切换为单栏放大阅读模式（可自由双指缩放）'
+          : '已切换为整页完整适配模式（全屏无裁切）',
     );
   }
 
@@ -295,13 +338,13 @@ pre, code {
               ),
               onPressed: _toggleLayoutMode,
               icon: Icon(
-                _mobileFitMode
+                _mobileReflowMode
                     ? Icons.smartphone_rounded
-                    : Icons.desktop_windows_outlined,
+                    : Icons.fit_screen_outlined,
                 size: 16,
               ),
               label: Text(
-                _mobileFitMode ? '手机排版' : '原版',
+                _mobileReflowMode ? '单栏模式' : '整页适配',
                 style: const TextStyle(fontSize: 12),
               ),
             ),

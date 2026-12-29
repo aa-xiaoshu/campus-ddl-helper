@@ -4,6 +4,7 @@ import '../../core/brand.dart';
 import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../../services/local_attachment_service.dart';
 import '../pages/webview_launcher_page.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
@@ -458,6 +459,22 @@ class _AgendaPageState extends State<AgendaPage> {
                                             ),
                                           );
                                         },
+                                  onOpenAttachment: !task.hasAttachment
+                                      ? null
+                                      : () async {
+                                          try {
+                                            await LocalAttachmentService
+                                                .openAttachment(
+                                              task.attachmentPath!,
+                                            );
+                                          } catch (e) {
+                                            if (!context.mounted) return;
+                                            showAppToast(
+                                              context,
+                                              '无法打开附件：$e',
+                                            );
+                                          }
+                                        },
                                   onDeleteLocal: task.id.startsWith('local:')
                                       ? () => controller.deleteLocalTask(task)
                                       : null,
@@ -604,6 +621,8 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
   late final TextEditingController _seatCtrl;
   late final TextEditingController _noteCtrl;
   DateTime? _deadline;
+  String? _attachmentPath;
+  String? _attachmentName;
   bool _saving = false;
 
   @override
@@ -617,6 +636,8 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
     _seatCtrl = TextEditingController(text: t.seatNumber ?? '');
     _noteCtrl = TextEditingController(text: t.note ?? '');
     _deadline = t.deadline;
+    _attachmentPath = t.attachmentPath;
+    _attachmentName = t.attachmentName;
   }
 
   @override
@@ -656,6 +677,30 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
     });
   }
 
+  Future<void> _pickAttachment() async {
+    try {
+      final picked = await LocalAttachmentService.pickAttachment();
+      if (picked == null || !mounted) return;
+      setState(() {
+        _attachmentPath = picked.path;
+        _attachmentName = picked.name;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      showAppToast(context, '导入文件失败：$e');
+    }
+  }
+
+  Future<void> _openAttachment() async {
+    if (_attachmentPath == null || _attachmentPath!.isEmpty) return;
+    try {
+      await LocalAttachmentService.openAttachment(_attachmentPath!);
+    } catch (e) {
+      if (!mounted) return;
+      showAppToast(context, '无法打开附件：$e');
+    }
+  }
+
   Future<void> _saveChanges() async {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
@@ -665,36 +710,25 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
     setState(() => _saving = true);
     try {
       final original = widget.task;
-      final beforeIds =
-          widget.controller.visibleAgendaTasks.map((e) => e.id).toSet();
-      await widget.controller.deleteLocalTask(original);
-      await widget.controller.addManualTask(
+      final courseTrim = _courseCtrl.text.trim();
+      final locTrim = _locationCtrl.text.trim();
+      final seatTrim = _seatCtrl.text.trim();
+      final noteTrim = _noteCtrl.text.trim();
+
+      final updated = original.copyWith(
         title: title,
         kind: _kind,
-        source: original.source,
-        courseName: _courseCtrl.text,
+        courseName: courseTrim.isEmpty ? '' : courseTrim,
         deadline: _deadline,
-        location: _locationCtrl.text,
-        seatNumber: _seatCtrl.text,
-        note: _noteCtrl.text,
+        clearDeadline: _deadline == null,
+        location: locTrim.isEmpty ? '' : locTrim,
+        seatNumber: seatTrim.isEmpty ? '' : seatTrim,
+        note: noteTrim.isEmpty ? '' : noteTrim,
+        attachmentPath: _attachmentPath,
+        attachmentName: _attachmentName,
+        clearAttachment: _attachmentPath == null || _attachmentPath!.isEmpty,
       );
-      if (original.isPinned || original.status.isDone) {
-        final candidates = widget.controller.visibleAgendaTasks
-            .where((t) =>
-                t.id.startsWith('local:') &&
-                !beforeIds.contains(t.id) &&
-                t.title == title)
-            .toList();
-        if (candidates.isNotEmpty) {
-          final created = candidates.first;
-          if (original.isPinned) {
-            await widget.controller.setTaskPinned(created, true);
-          }
-          if (original.status.isDone) {
-            await widget.controller.toggleTaskDone(created);
-          }
-        }
-      }
+      await widget.controller.updateLocalTask(updated);
       if (mounted) Navigator.pop(context);
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -828,6 +862,59 @@ class _LocalTaskEditSheetState extends State<_LocalTaskEditSheet> {
                 maxLines: 4,
                 decoration: const InputDecoration(labelText: '备注'),
               ),
+              const SizedBox(height: 12),
+              if (_attachmentName != null && _attachmentName!.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppPalette.cobaltSoft,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.attach_file_rounded,
+                        size: 18,
+                        color: AppPalette.cobaltBrand,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          _attachmentName!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: AppPalette.cobaltBrand,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _openAttachment,
+                        child: const Text('打开'),
+                      ),
+                      IconButton(
+                        tooltip: '移除附件',
+                        onPressed: () => setState(() {
+                          _attachmentPath = null;
+                          _attachmentName = null;
+                        }),
+                        icon: const Icon(Icons.close, size: 18),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ],
+                  ),
+                )
+              else
+                OutlinedButton.icon(
+                  onPressed: _pickAttachment,
+                  icon: const Icon(Icons.attach_file_rounded, size: 18),
+                  label: const Text('导入作业附件（PDF / Word / 图片等）'),
+                ),
               const SizedBox(height: 16),
               Row(
                 children: [

@@ -5,6 +5,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/chinese_notice_parser.dart';
+import '../../services/local_attachment_service.dart';
 import '../../services/offline_ocr_service.dart';
 import '../pages/ai_settings_page.dart';
 import 'app_toast.dart';
@@ -30,6 +31,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   final _seatCtrl = TextEditingController();
   final _noteCtrl = TextEditingController();
   DateTime? _deadline;
+  PickedAttachment? _manualAttachment;
 
   // Tab 2: 粘贴文字解析（不自动读取剪贴板）
   final _pasteCtrl = TextEditingController();
@@ -95,6 +97,17 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     });
   }
 
+  Future<void> _pickManualAttachment() async {
+    try {
+      final picked = await LocalAttachmentService.pickAttachment();
+      if (picked == null || !mounted) return;
+      setState(() => _manualAttachment = picked);
+    } catch (e) {
+      if (!mounted) return;
+      showAppToast(context, '导入文件失败：$e');
+    }
+  }
+
   Future<void> _saveManual() async {
     final title = _titleCtrl.text.trim();
     if (title.isEmpty) {
@@ -110,6 +123,8 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       location: _locationCtrl.text,
       seatNumber: _seatCtrl.text,
       note: _noteCtrl.text,
+      attachmentPath: _manualAttachment?.path,
+      attachmentName: _manualAttachment?.name,
     );
     if (mounted) Navigator.pop(context);
   }
@@ -178,34 +193,70 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     try {
       final file = await _imagePicker.pickImage(
         source: source,
-        maxWidth: 1600,
-        imageQuality: 85,
+        maxWidth: 2400,
+        imageQuality: 95,
       );
       if (file == null) return;
       _pickedImagePath = file.path;
+
+      final autoUseCloudVision = widget.controller.hasCloudAiKey;
       setState(() {
         _isRunningOcr = true;
-        _ocrBusyLabel = '正在本地离线识图并还原表格行…';
+        _ocrBusyLabel = autoUseCloudVision
+            ? '正在调用免费高清视觉模型（GLM-4.6V-Flash）识别图片…'
+            : '正在本地离线识图并还原表格行…';
         _ocrStatus = null;
         _ocrError = null;
       });
+
       final res = await _ocrService.recognizeImageFile(file.path);
       if (!mounted) return;
       final joinedRaw = res.rawRows.join('\n').trim();
       _ocrRawTextCtrl.text = joinedRaw;
+
+      // 若已配置免费视觉 API，选图后自动直出视觉 AI 简体中文结果（并用离线 OCR 文本辅助核对）
+      if (autoUseCloudVision) {
+        final sw = Stopwatch()..start();
+        try {
+          final aiDrafts = await widget.controller.extractWithCloudAiImage(
+            imagePath: file.path,
+            fallbackOcrText: joinedRaw,
+          );
+          if (!mounted) return;
+          final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
+          setState(() {
+            _ocrDrafts =
+                aiDrafts.map((d) => _EditableDraft(draft: d)).toList();
+            _ocrStatus = 'AI 视觉识图完成（${sec}s），共 ${aiDrafts.length} 条';
+            if (aiDrafts.isEmpty) {
+              _ocrError = 'AI 未从图片中识别到有效待办，可检查下方原文或切换推理模型重试。';
+            }
+          });
+          return;
+        } catch (e) {
+          if (!mounted) return;
+          setState(() {
+            _ocrDrafts =
+                res.drafts.map((d) => _EditableDraft(draft: d)).toList();
+            _ocrError = '云端视觉识别失败（已回退到本地离线识图）：$e';
+          });
+          return;
+        }
+      }
+
       setState(() {
         _ocrDrafts = res.drafts.map((d) => _EditableDraft(draft: d)).toList();
-        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「AI 看图直识」）';
+        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「免费 AI 看图」）';
         if (joinedRaw.isEmpty) {
-          _ocrError = '离线 OCR 未识别到文字，可点下方「AI 看图直识」直接解析原图。';
+          _ocrError = '离线 OCR 未识别到文字，建议点下方「免费 AI 看图」直接解析原图。';
         } else if (_ocrDrafts.isEmpty) {
-          _ocrError = '已识别出原文，可点下方「AI 看图直识」或微调原文后重解析。';
+          _ocrError = '已识别出原文，可点下方「免费 AI 看图」或微调原文后重解析。';
         }
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _ocrError = '离线识图失败：$e';
+        _ocrError = '识图失败：$e';
       });
     } finally {
       if (mounted) {
@@ -433,6 +484,49 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             hintText: '如：提交到班委邮箱 / 开卷可带纸质笔记',
           ),
         ),
+        const SizedBox(height: 12),
+        if (_manualAttachment != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppPalette.cobaltSoft,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.attach_file_rounded,
+                  size: 18,
+                  color: AppPalette.cobaltBrand,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    _manualAttachment!.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppPalette.cobaltBrand,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '移除附件',
+                  onPressed: () => setState(() => _manualAttachment = null),
+                  icon: const Icon(Icons.close, size: 18),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+          )
+        else
+          OutlinedButton.icon(
+            onPressed: _pickManualAttachment,
+            icon: const Icon(Icons.attach_file_rounded, size: 18),
+            label: const Text('导入作业附件（PDF / Word / 图片等，可选）'),
+          ),
         const SizedBox(height: 18),
         FilledButton(
           onPressed: _saveManual,

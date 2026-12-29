@@ -39,6 +39,17 @@
                 android:resource="@xml/ddl_home_widget_info" />
         </receiver>
 
+        <!-- 本地待办附件安全打开 Provider（使用独立 authority 避免与插件冲突） -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.attachment.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/attachment_file_paths" />
+        </provider>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

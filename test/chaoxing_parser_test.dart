@@ -246,6 +246,72 @@ void main() {
       expect(graded.statusLabel, '已出分');
     });
 
+    test('reads overall total score (80) instead of question-1 .mark_score (50)', () {
+      final stub = GradeItem(
+        taskId: 'chaoxing:work:266900369:59999999',
+        courseId: sampleCourse.id,
+        courseName: sampleCourse.name,
+        title: '多题综合测验',
+        statusLabel: '已完成',
+        cachedAt: DateTime(2026, 12, 28),
+      );
+
+      // 复现真实场景：作业总分 80 分，但第 1 题的 .mark_score 为 50 分、第 2 题为 30 分
+      const multiQuestionHtml = '''
+      <html><body>
+        <div class="mark_table">
+          <div class="infoHead">
+            <span>题量: 2</span>
+            <span>满分: 100</span>
+            <span>作答时间: 12-16 11:16 至 12-16 11:58</span>
+            <span class="resultNum"><i>80</i> 分</span>
+          </div>
+          <div class="mark_item">
+            <h2 class="type_tit">一. 简答题（共2题，100分）</h2>
+            <div class="questionLi">
+              <div class="mark_score"><span class="totalScore"><i>50</i>分</span></div>
+              <div>1. (简答题) 我的答案： 50 分</div>
+            </div>
+            <div class="questionLi">
+              <div class="mark_score"><span class="totalScore"><i>30</i>分</span></div>
+              <div>2. (简答题) 我的答案： 30 分</div>
+            </div>
+          </div>
+        </div>
+      </body></html>
+      ''';
+
+      final parsed = ChaoxingParser.parseGradeDetail(
+        html: multiQuestionHtml,
+        stub: stub,
+        now: DateTime(2026, 12, 29),
+      );
+      expect(parsed.score, 80);
+      expect(parsed.fullScore, 100);
+      expect(parsed.displayGrade, '80 / 100');
+
+      // 即使顶部没有作答时间，只要总分在头部 DOM，也绝不能被题目内部的 .mark_score(50) 覆盖
+      const domOnlyMultiQuestionHtml = '''
+      <html><body>
+        <div class="mark_item">
+          <div class="questionLi">
+            <div class="mark_score">50分</div>
+          </div>
+        </div>
+        <div class="infoHead">
+          <span>满分: 100</span>
+          <span class="resultNum">80</span>
+        </div>
+      </body></html>
+      ''';
+      final parsedDom = ChaoxingParser.parseGradeDetail(
+        html: domOnlyMultiQuestionHtml,
+        stub: stub,
+        now: DateTime(2026, 12, 29),
+      );
+      expect(parsedDom.score, 80);
+    });
+
     test('parses task point progress and deduplicates course files by dataId', () {
       const chapHtml = '<div>已完成任务点: <span class="num">6</span>/9</div>';
       final prog = ChaoxingParser.parseTaskPointProgress(chapHtml);

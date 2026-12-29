@@ -18,7 +18,19 @@ class LocalDatabase {
     final dbPath = p.join(basePath, 'campus_ddl_v1.db');
     _db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
+      onUpgrade: (database, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          try {
+            await database
+                .execute('ALTER TABLE tasks ADD COLUMN attachment_path TEXT');
+          } catch (_) {}
+          try {
+            await database
+                .execute('ALTER TABLE tasks ADD COLUMN attachment_name TEXT');
+          } catch (_) {}
+        }
+      },
       onCreate: (database, version) async {
         await database.execute('''
           CREATE TABLE courses (
@@ -52,6 +64,8 @@ class LocalDatabase {
             note TEXT,
             external_url TEXT,
             raw_answer_id TEXT,
+            attachment_path TEXT,
+            attachment_name TEXT,
             is_pinned INTEGER NOT NULL DEFAULT 0,
             is_hidden INTEGER NOT NULL DEFAULT 0,
             updated_at_ms INTEGER NOT NULL
@@ -165,19 +179,23 @@ class LocalDatabase {
     return rows.map(TaskItem.fromMap).toList();
   }
 
-  /// 同步平台任务时保留用户对单条任务的 is_hidden 与 is_pinned 设置
+  /// 同步平台任务时保留用户对单条任务的 is_hidden、is_pinned 与本地附件绑定
   Future<void> upsertTasksPreservingFlags(List<TaskItem> incoming) async {
     final database = await db;
     final existingRows = await database.query(
       'tasks',
-      columns: ['id', 'is_hidden', 'is_pinned'],
+      columns: ['id', 'is_hidden', 'is_pinned', 'attachment_path', 'attachment_name'],
     );
     final hiddenMap = <String, bool>{};
     final pinnedMap = <String, bool>{};
+    final attachPathMap = <String, String?>{};
+    final attachNameMap = <String, String?>{};
     for (final r in existingRows) {
       final id = r['id'] as String;
       hiddenMap[id] = (r['is_hidden'] as int? ?? 0) == 1;
       pinnedMap[id] = (r['is_pinned'] as int? ?? 0) == 1;
+      attachPathMap[id] = r['attachment_path'] as String?;
+      attachNameMap[id] = r['attachment_name'] as String?;
     }
 
     final batch = database.batch();
@@ -185,6 +203,8 @@ class LocalDatabase {
       final merged = t.copyWith(
         isHidden: hiddenMap[t.id] ?? t.isHidden,
         isPinned: pinnedMap[t.id] ?? t.isPinned,
+        attachmentPath: t.attachmentPath ?? attachPathMap[t.id],
+        attachmentName: t.attachmentName ?? attachNameMap[t.id],
       );
       batch.insert(
         'tasks',
@@ -256,6 +276,16 @@ class LocalDatabase {
       'grades',
       grade.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// 解析规则升级后重置学习通已缓存的分数，使下次同步自动按新规则校准总分
+  Future<void> clearChaoxingCachedScores() async {
+    final database = await db;
+    await database.update(
+      'grades',
+      {'score': null, 'rating_label': null},
+      where: "task_id LIKE 'chaoxing:%'",
     );
   }
 

@@ -64,6 +64,9 @@ class _InMemoryDatabase extends LocalDatabase {
   }
 
   @override
+  Future<void> clearChaoxingCachedScores() async {}
+
+  @override
   Future<List<CourseFileItem>> getCourseFiles(String courseId) async =>
       const [];
 
@@ -127,6 +130,7 @@ void main() {
       (WidgetTester tester) async {
     var hidden = false;
     var edited = false;
+    var openedAttachment = false;
     final now = DateTime(2026, 12, 29, 12, 0);
     final task = TaskItem(
       id: 'local:exam_1',
@@ -138,6 +142,8 @@ void main() {
       deadline: DateTime(2026, 12, 30, 8, 30),
       location: '江安一教A座302',
       seatNumber: '18号',
+      attachmentPath: '/data/user/0/app/files/attachments/exp3.pdf',
+      attachmentName: '实验三要求.pdf',
       updatedAt: now,
     );
 
@@ -152,6 +158,7 @@ void main() {
             onTogglePin: () {},
             onToggleDone: () {},
             onEditLocal: () => edited = true,
+            onOpenAttachment: () => openedAttachment = true,
           ),
         ),
       ),
@@ -162,6 +169,11 @@ void main() {
     expect(find.text('识图'), findsOneWidget);
     expect(find.text('江安一教A座302'), findsOneWidget);
     expect(find.text('座位 18号'), findsOneWidget);
+    expect(find.text('实验三要求.pdf'), findsOneWidget);
+
+    await tester.tap(find.text('实验三要求.pdf'));
+    await tester.pumpAndSettle();
+    expect(openedAttachment, isTrue);
 
     // 点击本地卡片主体 -> 触发编辑回调
     await tester.tap(find.text('数学分析-1 期末考试'));

@@ -76,16 +76,29 @@ class CloudAiService {
   static const List<AiProviderPreset> presets = [
     AiProviderPreset(
       id: 'zhipu_free',
-      name: '智谱开放平台（GLM-4V-Flash）',
-      badge: '官方免费 · 支持看图',
+      name: '智谱开放平台（GLM-4.6V-Flash）',
+      badge: '新一代免费 SOTA · 强识图',
       baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
-      visionModel: 'glm-4v-flash',
+      visionModel: 'glm-4.6v-flash',
       textModel: 'glm-4-flash',
       consoleUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys',
       tutorialSteps: [
         '点下方「打开官网领免费 Key」，用手机号或微信登录智谱开放平台',
         '在 API Keys 页面点「添加新的 API Key」，名字随便填，生成后复制整串密钥',
-        '切回本页粘贴到下方输入框并保存即可（默认选用官方免费模型，无需充值）',
+        '切回本页粘贴到下方输入框并保存即可（默认选用新一代官方免费视觉模型 GLM-4.6V-Flash，无需充值）',
+      ],
+    ),
+    AiProviderPreset(
+      id: 'zhipu_thinking',
+      name: '智谱视觉推理版（GLM-4.1V-Thinking-Flash）',
+      badge: '官方免费 · 复杂表格推理',
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      visionModel: 'glm-4.1v-thinking-flash',
+      textModel: 'glm-4-flash',
+      consoleUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys',
+      tutorialSteps: [
+        '与智谱标准版共用同一个免费 API Key，无需额外注册或充值',
+        '遇到特别复杂的多列课表或密密麻麻的考试安排截图时，可切到此思考版提升准确率',
       ],
     ),
     AiProviderPreset(
@@ -207,34 +220,54 @@ class CloudAiService {
     final dataUrl = 'data:$mime;base64,${base64Encode(bytes)}';
 
     final refNow = now ?? DateTime.now();
-    final content = await _postChatCompletion(
-      baseUrl: baseUrl,
-      apiKey: apiKey,
-      body: {
-        'model': visionModel,
-        'temperature': 0.1,
-        'max_tokens': 1200,
-        'messages': [
-          {
-            'role': 'system',
-            'content': AiNoticeExtractor.buildSystemPrompt(refNow),
-          },
-          {
-            'role': 'user',
-            'content': [
-              {
-                'type': 'image_url',
-                'image_url': {'url': dataUrl},
-              },
-              {
-                'type': 'text',
-                'text': AiNoticeExtractor.buildImageUserPrompt(),
-              },
-            ],
-          },
-        ],
-      },
-    );
+    Future<String> callVision(String modelName) {
+      return _postChatCompletion(
+        baseUrl: baseUrl,
+        apiKey: apiKey,
+        body: {
+          'model': modelName,
+          'temperature': 0.1,
+          'max_tokens': 1500,
+          'messages': [
+            {
+              'role': 'system',
+              'content': AiNoticeExtractor.buildSystemPrompt(refNow),
+            },
+            {
+              'role': 'user',
+              'content': [
+                {
+                  'type': 'image_url',
+                  'image_url': {'url': dataUrl},
+                },
+                {
+                  'type': 'text',
+                  'text': AiNoticeExtractor.buildImageUserPrompt(
+                    ocrHint: fallbackOcrText,
+                  ),
+                },
+              ],
+            },
+          ],
+        },
+      );
+    }
+
+    String content;
+    try {
+      content = await callVision(visionModel);
+    } on CloudAiException catch (e) {
+      // 若账号尚未开通新版 glm-4.6v-flash，自动无感回退到 glm-4v-flash
+      if (visionModel == 'glm-4.6v-flash' &&
+          (e.message.contains('模型') ||
+              e.message.contains('model') ||
+              e.message.contains('400') ||
+              e.message.contains('404'))) {
+        content = await callVision('glm-4v-flash');
+      } else {
+        rethrow;
+      }
+    }
 
     return AiNoticeExtractor.parseAiResponseToDrafts(content, now: refNow);
   }
