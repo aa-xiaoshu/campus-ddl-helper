@@ -28,6 +28,42 @@ class ToolsPage extends StatelessWidget {
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
             children: [
+              if (controller.statusBanner != null) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: AppPalette.cobaltSoft,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    controller.statusBanner!,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppPalette.cobaltBrand,
+                    ),
+                  ),
+                ),
+              ],
+              if (controller.lastError != null) ...[
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: AppPalette.urgencyRedSoft,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    controller.lastError!,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppPalette.urgencyRed,
+                    ),
+                  ),
+                ),
+              ],
               // 1. 常用工具卡片
               Card(
                 child: Column(

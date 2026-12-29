@@ -57,7 +57,9 @@ class YuketangAdapter implements LearningPlatformAdapter {
 
   void _ensureNotTripped() {
     if (isCircuitBreakerOpen) {
-      final mins = (_circuitBreakerUntil!.difference(DateTime.now()).inSeconds / 60).ceil();
+      final mins =
+          (_circuitBreakerUntil!.difference(DateTime.now()).inSeconds / 60)
+              .ceil();
       throw RiskControlException('雨课堂触发限流熔断保护，请约 $mins 分钟后再试。');
     }
   }
@@ -92,7 +94,8 @@ class YuketangAdapter implements LearningPlatformAdapter {
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.userAgentHeader, desktopUa);
       req.headers.set(HttpHeaders.refererHeader, 'https://$host/v2/web/index');
-      req.headers.set(HttpHeaders.acceptHeader, 'application/json, text/plain, */*');
+      req.headers
+          .set(HttpHeaders.acceptHeader, 'application/json, text/plain, */*');
       req.headers.set('xtbz', 'ykt');
       if (csrf.isNotEmpty) {
         req.headers.set('X-CSRFToken', csrf);
@@ -147,17 +150,63 @@ class YuketangAdapter implements LearningPlatformAdapter {
     required String cookieHeader,
     void Function(AuditLogEntry entry)? onAudit,
   }) async {
-    final body = await _safeGetJson(
-      uri: Uri.https(host, '/v2/api/web/courses/list', {'identity': '2'}),
-      cookieHeader: cookieHeader,
-      onAudit: onAudit,
-      summary: '拉取雨课堂课程列表',
-    );
-    return YuketangParser.parseCourseList(
-      body,
-      host: host,
-      now: DateTime.now(),
-    );
+    final now = DateTime.now();
+    Object? primaryError;
+    List<CourseItem> courses = const [];
+
+    try {
+      final body = await _safeGetJson(
+        uri: Uri.https(host, '/v2/api/web/courses/list', {'identity': '2'}),
+        cookieHeader: cookieHeader,
+        onAudit: onAudit,
+        summary: '拉取雨课堂课程列表',
+      );
+      courses = YuketangParser.parseCourseList(
+        body,
+        host: host,
+        now: now,
+      );
+    } on SessionExpiredException {
+      rethrow;
+    } on RiskControlException {
+      rethrow;
+    } on FormatException catch (e) {
+      primaryError = e;
+    }
+
+    if (courses.isNotEmpty) return courses;
+
+    // 兜底：部分长江雨课堂 / LMS 课程通过 mooc-api/v1/lms/user/user-courses 返回
+    await Future<void>.delayed(_requestInterval);
+    try {
+      final fallbackBody = await _safeGetJson(
+        uri: Uri.https(
+          host,
+          '/mooc-api/v1/lms/user/user-courses/',
+          {
+            'status': '1',
+            'page': '1',
+            'no_page': '1',
+            'term': 'latest',
+          },
+        ),
+        cookieHeader: cookieHeader,
+        onAudit: onAudit,
+        summary: '兜底拉取雨课堂 LMS 课程列表',
+      );
+      return YuketangParser.parseCourseList(
+        fallbackBody,
+        host: host,
+        now: now,
+      );
+    } on SessionExpiredException {
+      rethrow;
+    } on RiskControlException {
+      rethrow;
+    } catch (_) {
+      if (primaryError != null) throw primaryError;
+      return courses;
+    }
   }
 
   @override
@@ -196,7 +245,8 @@ class YuketangAdapter implements LearningPlatformAdapter {
     );
 
     final updatedCourse = course.copyWith(
-      completedTasks: fetchTaskPoints ? parsed.completedCount : course.completedTasks,
+      completedTasks:
+          fetchTaskPoints ? parsed.completedCount : course.completedTasks,
       totalTasks: fetchTaskPoints ? parsed.totalCount : course.totalTasks,
       lastSyncedAt: now,
     );

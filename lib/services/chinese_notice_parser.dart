@@ -45,18 +45,67 @@ class ParsedTaskDraft {
 class ChineseNoticeParser {
   ChineseNoticeParser._();
 
-  static const _examKeywords = ['考试', '期末', '期中', '机考', '笔试', '补考', '缓考', '考场', '座位'];
-  static const _assignmentKeywords = ['作业', '实验', '报告', '论文', '小测', '测验', '提交', '上交', 'DDL', 'ddl', '打卡'];
+  static const _examKeywords = [
+    '考试',
+    '期末',
+    '期中',
+    '机考',
+    '笔试',
+    '补考',
+    '缓考',
+    '考场',
+    '座位',
+    '开卷',
+    '闭卷',
+    '随堂考',
+  ];
+  static const _assignmentKeywords = [
+    '作业',
+    '实验',
+    '报告',
+    '论文',
+    '小测',
+    '测验',
+    '提交',
+    '上交',
+    'DDL',
+    'ddl',
+    '打卡',
+  ];
+  static const _tableHeaderKeywords = [
+    '课程名称',
+    '课程名',
+    '课程代码',
+    '课程号',
+    '考试日期',
+    '考试时间',
+    '考试地点',
+    '考试校区',
+    '校区',
+    '考场',
+    '教室',
+    '座位号',
+    '序号',
+    '考试方式',
+    '任课教师',
+  ];
 
   /// 将离线 OCR 返回的带坐标文字块，按纵坐标聚成视觉行，再按横坐标从左到右拼接
   static List<String> clusterBlocksIntoRows(List<OcrTextBlock> blocks) {
-    if (blocks.isEmpty) return const [];
-    final sorted = List<OcrTextBlock>.from(blocks)
-      ..sort((a, b) => a.centerY.compareTo(b.centerY));
+    final cleanedBlocks = blocks
+        .where((b) => b.text.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) {
+        final cy = a.centerY.compareTo(b.centerY);
+        if (cy != 0) return cy;
+        final lx = a.left.compareTo(b.left);
+        if (lx != 0) return lx;
+        return a.top.compareTo(b.top);
+      });
+    if (cleanedBlocks.isEmpty) return const [];
 
     final rows = <List<OcrTextBlock>>[];
-    for (final block in sorted) {
-      if (block.text.trim().isEmpty) continue;
+    for (final block in cleanedBlocks) {
       if (rows.isEmpty) {
         rows.add([block]);
         continue;
@@ -76,9 +125,16 @@ class ChineseNoticeParser {
     }
 
     return rows.map((row) {
-      row.sort((a, b) => a.left.compareTo(b.left));
-      return row.map((b) => b.text.trim()).join(' ');
-    }).toList();
+      row.sort((a, b) {
+        final lx = a.left.compareTo(b.left);
+        if (lx != 0) return lx;
+        return a.top.compareTo(b.top);
+      });
+      return row
+          .map((b) => b.text.replaceAll(RegExp(r'\s+'), ' ').trim())
+          .where((t) => t.isNotEmpty)
+          .join(' ');
+    }).where((r) => r.isNotEmpty).toList();
   }
 
   /// 直接从离线 OCR 坐标块解析出一条或多条待办/考试草稿
@@ -96,45 +152,72 @@ class ChineseNoticeParser {
     DateTime? now,
   }) {
     final refNow = now ?? DateTime.now();
-    final lines = rawText
+    final rawLines = rawText
         .split(RegExp(r'\r?\n'))
         .map((l) => l.replaceAll(RegExp(r'\s+'), ' ').trim())
         .where((l) => l.isNotEmpty)
         .toList();
 
-    if (lines.isEmpty) return const [];
+    if (rawLines.isEmpty) return const [];
+
+    // 先过滤明显的多列表头行和孤立序号行（如 OCR 切碎的单独 "1"、"2"）
+    final filteredLines = rawLines
+        .where(
+          (l) =>
+              !_looksLikeTableHeader(l, refNow) &&
+              !_isStandaloneRowIndex(l),
+        )
+        .toList();
+    final hadTableHeader = filteredLines.length < rawLines.length;
+    final lines = filteredLines.isNotEmpty ? filteredLines : rawLines;
 
     // 情况 1：多行考试表/待办清单（至少有 2 行各自带独立日期或时间）
-    final dateHitLines = lines.where((l) => extractDateTime(l, refNow) != null).length;
+    final dateHitLines =
+        lines.where((l) => extractDateTime(l, refNow) != null).length;
     if (dateHitLines >= 2) {
       final drafts = <ParsedTaskDraft>[];
       for (final line in lines) {
-        if (_looksLikeTableHeader(line)) continue;
+        if (_looksLikeTableHeader(line, refNow)) continue;
         final dt = extractDateTime(line, refNow);
         if (dt == null) continue;
-        drafts.add(_parseSingleSegment(line, refNow, forcedDateTime: dt));
+        drafts.add(
+          _parseSingleSegment(
+            line,
+            refNow,
+            forcedDateTime: dt,
+            fromTableRow: true,
+          ),
+        );
       }
       if (drafts.isNotEmpty) return drafts;
     }
 
-    // 情况 2：一整段微信/QQ/钉钉群通知，合并解析为 1 条结构化待办
+    // 情况 2：一整段微信/QQ/钉钉群通知或带表头的单行记录，合并解析为 1 条结构化待办
     final merged = lines.join(' ');
-    return [_parseSingleSegment(merged, refNow)];
+    return [
+      _parseSingleSegment(
+        merged,
+        refNow,
+        fromTableRow: hadTableHeader && lines.length == 1,
+      ),
+    ];
   }
 
   static ParsedTaskDraft _parseSingleSegment(
     String text,
     DateTime now, {
     DateTime? forcedDateTime,
+    bool fromTableRow = false,
   }) {
     final deadline = forcedDateTime ?? extractDateTime(text, now);
     final location = extractLocation(text);
     final seat = extractSeatNumber(text);
-    final courseName = extractCourseName(text);
+    var courseName = extractCourseName(text);
 
     final isExam = _examKeywords.any((k) => text.contains(k)) ||
         (location != null && seat != null);
-    final isAssignment = !isExam && _assignmentKeywords.any((k) => text.contains(k));
+    final isAssignment =
+        !isExam && _assignmentKeywords.any((k) => text.contains(k));
     final kind = isExam
         ? TaskKind.exam
         : (isAssignment ? TaskKind.assignment : TaskKind.manual);
@@ -147,6 +230,10 @@ class ChineseNoticeParser {
       kind: kind,
     );
 
+    if (courseName == null && (fromTableRow || (isExam && location != null))) {
+      courseName = _inferTableCourseName(cleanTitle);
+    }
+
     return ParsedTaskDraft(
       title: cleanTitle,
       kind: kind,
@@ -158,71 +245,100 @@ class ChineseNoticeParser {
     );
   }
 
-  static bool _looksLikeTableHeader(String line) {
-    final headerHits = ['课程名称', '考试时间', '考试地点', '考场', '座位号', '序号']
-        .where((k) => line.contains(k))
-        .length;
-    return headerHits >= 2;
+  static bool _looksLikeTableHeader(String line, DateTime now) {
+    final headerHits =
+        _tableHeaderKeywords.where((k) => line.contains(k)).length;
+    if (headerHits >= 2 && extractDateTime(line, now) == null) {
+      return true;
+    }
+    return false;
   }
 
-  /// 提取日期与时间，支持绝对日期、中文月日、今天/明天/后天、本周X/下周X
-  static DateTime? extractDateTime(String text, DateTime now) {
-    int? hour;
-    int? minute;
+  static bool _isStandaloneRowIndex(String line) {
+    return RegExp(r'^(?:[\(（]\d{1,3}[\)）]|\d{1,3}[.、)\）]?)$').hasMatch(line);
+  }
 
-    // 优先提取明确的时间点或时间段起点（例如 08:30-10:30 / 23:59 / 晚8点半 / 上午9点）
-    final hhmm = RegExp(r'(\d{1,2})\s*[:：]\s*(\d{2})').firstMatch(text);
-    if (hhmm != null) {
-      hour = int.tryParse(hhmm.group(1)!);
-      minute = int.tryParse(hhmm.group(2)!);
+  static String? _inferTableCourseName(String cleanTitle) {
+    var candidate = cleanTitle
+        .replaceAll(
+          RegExp(r'(?:期末|期中|补考|缓考)?(?:考试|机考|笔试|随堂考|开卷|闭卷)$'),
+          '',
+        )
+        .trim();
+    candidate = candidate
+        .replaceAll(RegExp(r'^[《【]|[\》】]$'), '')
+        .trim();
+    if (candidate.length >= 2 &&
+        candidate.length <= 24 &&
+        !RegExp(r'[，,。；;！？!?]').hasMatch(candidate)) {
+      return candidate;
+    }
+    return null;
+  }
+
+  /// 提取日期与时间，支持绝对日期（含点分日期）、中文月日、今天/明天/后天、本周X/下周X及中文口语时间
+  static DateTime? extractDateTime(String text, DateTime now) {
+    final parsedClock = _extractClockTime(text);
+    final hour = parsedClock?.$1;
+    final minute = parsedClock?.$2;
+
+    final int defaultHour;
+    final int defaultMinute;
+    if (hour != null) {
+      defaultHour = hour;
+      defaultMinute = minute ?? 0;
+    } else if (text.contains('上课前')) {
+      defaultHour = 8;
+      defaultMinute = 0;
+    } else if (text.contains('中午前') || text.contains('中午')) {
+      defaultHour = 12;
+      defaultMinute = 0;
     } else {
-      final cnClock =
-          RegExp(r'(上午|早上|中午|下午|晚上|晚)?\s*(\d{1,2})\s*点(?:(半)|(\d{1,2})\s*分?)?')
-              .firstMatch(text);
-      if (cnClock != null) {
-        final period = cnClock.group(1) ?? '';
-        var h = int.tryParse(cnClock.group(2)!) ?? 23;
-        if ((period == '下午' || period == '晚上' || period == '晚') && h < 12) {
-          h += 12;
-        }
-        hour = h.clamp(0, 23);
-        minute = cnClock.group(3) != null
-            ? 30
-            : (int.tryParse(cnClock.group(4) ?? '0') ?? 0);
+      defaultHour = 23;
+      defaultMinute = 59;
+    }
+
+    // 1. YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY年MM月DD日
+    final ymd =
+        RegExp(r'(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?')
+            .firstMatch(text);
+    if (ymd != null) {
+      final y = int.parse(ymd.group(1)!);
+      final m = int.parse(ymd.group(2)!);
+      final d = int.parse(ymd.group(3)!);
+      if (_isValidMonthDay(m, d)) {
+        return DateTime(y, m, d, defaultHour, defaultMinute);
       }
     }
 
-    final defaultHour = hour ?? (text.contains('上课前') ? 8 : 23);
-    final defaultMinute = minute ?? (hour != null ? 0 : (text.contains('上课前') ? 0 : 59));
-
-    // 1. YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD
-    final ymd = RegExp(r'(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?').firstMatch(text);
-    if (ymd != null) {
-      return DateTime(
-        int.parse(ymd.group(1)!),
-        int.parse(ymd.group(2)!),
-        int.parse(ymd.group(3)!),
-        defaultHour,
-        defaultMinute,
-      );
-    }
-
-    // 2. MM月DD日 或 MM-DD / MM/DD
+    // 2. MM月DD日（支持后跟 (周五) / （星期五））或 MM-DD / MM/DD / M.D
     final mdCn = RegExp(r'(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?').firstMatch(text);
     if (mdCn != null) {
-      return _resolveMonthDay(
-        now,
-        int.parse(mdCn.group(1)!),
-        int.parse(mdCn.group(2)!),
-        defaultHour,
-        defaultMinute,
-      );
+      final m = int.parse(mdCn.group(1)!);
+      final d = int.parse(mdCn.group(2)!);
+      if (_isValidMonthDay(m, d)) {
+        return _resolveMonthDay(now, m, d, defaultHour, defaultMinute);
+      }
     }
-    final mdSlash = RegExp(r'(?<!\d)(\d{1,2})[-/](\d{1,2})(?!\d)').firstMatch(text);
+
+    final mdSlash =
+        RegExp(r'(?<![\d\-/])(\d{1,2})[-/](\d{1,2})(?![\d\-/])').firstMatch(text);
     if (mdSlash != null) {
       final m = int.parse(mdSlash.group(1)!);
       final d = int.parse(mdSlash.group(2)!);
-      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      if (_isValidMonthDay(m, d)) {
+        return _resolveMonthDay(now, m, d, defaultHour, defaultMinute);
+      }
+    }
+
+    // 点分短日期：1.8 08:30 / 01.08 14:30（排除版本号 v1.8、小数成绩/学分 3.5分、IP 192.168.1.1）
+    final mdDot = RegExp(
+      r'(?<![\d.vV第])(\d{1,2})\.(\d{1,2})(?![\d.%分学元倍万千小时GMBKmgbk])',
+    ).firstMatch(text);
+    if (mdDot != null) {
+      final m = int.parse(mdDot.group(1)!);
+      final d = int.parse(mdDot.group(2)!);
+      if (_isValidMonthDay(m, d)) {
         return _resolveMonthDay(now, m, d, defaultHour, defaultMinute);
       }
     }
@@ -232,35 +348,186 @@ class ChineseNoticeParser {
       final d = now.add(const Duration(days: 3));
       return DateTime(d.year, d.month, d.day, defaultHour, defaultMinute);
     }
-    if (text.contains('后天')) {
+    if (text.contains('后天') || text.contains('后晚')) {
       final d = now.add(const Duration(days: 2));
       return DateTime(d.year, d.month, d.day, defaultHour, defaultMinute);
     }
-    if (text.contains('明天') || text.contains('明晚')) {
+    if (text.contains('明天') || text.contains('明晚') || text.contains('明早')) {
       final d = now.add(const Duration(days: 1));
       return DateTime(d.year, d.month, d.day, defaultHour, defaultMinute);
     }
-    if (text.contains('今天') || text.contains('今晚')) {
+    if (text.contains('今天') || text.contains('今晚') || text.contains('今早')) {
       return DateTime(now.year, now.month, now.day, defaultHour, defaultMinute);
     }
 
-    // 4. 本周X / 下周X / 周X / 星期X
-    final weekMatch = RegExp(r'(本周|这周|下周)?(?:周|星期)([一二三四五六日天])').firstMatch(text);
+    // 4. 本周X / 这周X / 下周X / 下星期X / 周X / 星期X / 礼拜X
+    final weekMatch =
+        RegExp(r'(本周|这周|下周|本|这|下)?(?:周|星期|礼拜)([一二三四五六日天])')
+            .firstMatch(text);
     if (weekMatch != null) {
       final prefix = weekMatch.group(1) ?? '';
       final targetWeekday = _weekdayFromCn(weekMatch.group(2)!);
       final monday = DateTime(now.year, now.month, now.day)
           .subtract(Duration(days: now.weekday - 1));
       var target = monday.add(Duration(days: targetWeekday - 1));
-      if (prefix == '下周') {
+      if (prefix == '下' || prefix == '下周') {
         target = target.add(const Duration(days: 7));
-      } else if (prefix.isEmpty && target.isBefore(DateTime(now.year, now.month, now.day))) {
+      } else if (prefix.isEmpty &&
+          target.isBefore(DateTime(now.year, now.month, now.day))) {
         target = target.add(const Duration(days: 7));
       }
-      return DateTime(target.year, target.month, target.day, defaultHour, defaultMinute);
+      return DateTime(
+        target.year,
+        target.month,
+        target.day,
+        defaultHour,
+        defaultMinute,
+      );
     }
 
     return null;
+  }
+
+  /// 提取明确的时间点或时间段起点：08:30-10:30 / 14:30~16:30 / 24:00 / 今晚12点 / 今晚24点 / 明晚8点半 / 下午两点 / 八点半
+  static (int, int)? _extractClockTime(String text) {
+    // 1. 数字 HH:MM（取时间段起点）
+    final hhmm = RegExp(r'(?<!\d)(\d{1,2})\s*[:：]\s*(\d{2})(?!\d)').firstMatch(text);
+    if (hhmm != null) {
+      final rawH = int.tryParse(hhmm.group(1)!);
+      final rawM = int.tryParse(hhmm.group(2)!);
+      if (rawH != null && rawM != null) {
+        if (rawH == 24 && rawM == 0) {
+          return (23, 59);
+        }
+        if (rawH >= 0 && rawH <= 23 && rawM >= 0 && rawM <= 59) {
+          return (rawH, rawM);
+        }
+      }
+    }
+
+    // 2. 中文口语时刻（支持阿拉伯数字与中文数字：今晚12点 / 今晚24点 / 明晚8点半 / 下午两点 / 十二点 / 九点一刻）
+    final cnClockRe = RegExp(
+      r'(上午|早上|早晨|清晨|明早|今早|凌晨|中午|下午|午后|晚上|今晚|明晚|后晚|夜里|半夜|午夜|晚)?'
+      r'\s*([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*点'
+      r'(?:\s*(半|一刻|三刻)|(?:\s*([0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*分?))?',
+    );
+
+    final hasContextEvening =
+        RegExp(r'今晚|明晚|后晚|晚上|夜里|半夜|午夜').hasMatch(text) &&
+            !RegExp(r'上午|早上|早晨|清晨|明早|今早|凌晨|中午|下午|午后').hasMatch(text);
+
+    for (final match in cnClockRe.allMatches(text)) {
+      final rawPeriod = match.group(1) ?? '';
+      final hourToken = match.group(2)!;
+      final specialMin = match.group(3);
+      final minToken = match.group(4);
+
+      // 规避非时间表达，如 “快一点提交”、“注意一点”、“有一点”
+      if (hourToken == '一' &&
+          rawPeriod.isEmpty &&
+          specialMin == null &&
+          minToken == null) {
+        continue;
+      }
+
+      var h = _parseChineseOrArabicInt(hourToken);
+      if (h == null || h < 0 || h > 24) continue;
+
+      int m = 0;
+      if (specialMin == '半') {
+        m = 30;
+      } else if (specialMin == '一刻') {
+        m = 15;
+      } else if (specialMin == '三刻') {
+        m = 45;
+      } else if (minToken != null) {
+        final parsedMin = _parseChineseOrArabicInt(minToken);
+        if (parsedMin != null && parsedMin >= 0 && parsedMin <= 59) {
+          m = parsedMin;
+        }
+      }
+
+      // 24点统一归一化为 23:59
+      if (h == 24) {
+        return (23, 59);
+      }
+
+      final isEveningPeriod = const {
+        '晚上',
+        '今晚',
+        '明晚',
+        '后晚',
+        '夜里',
+        '半夜',
+        '午夜',
+        '晚',
+      }.contains(rawPeriod);
+      final isAfternoonPeriod = rawPeriod == '下午' || rawPeriod == '午后';
+
+      // 今晚12点 / 晚上12点 / 晚十二点 / 半夜12点 -> 当天 23:59
+      if (h == 12 && m == 0 && (isEveningPeriod || (rawPeriod.isEmpty && hasContextEvening))) {
+        return (23, 59);
+      }
+      if (h == 12 && rawPeriod == '凌晨') {
+        return (0, m);
+      }
+      if ((isAfternoonPeriod || isEveningPeriod || (rawPeriod.isEmpty && hasContextEvening)) &&
+          h >= 1 &&
+          h < 12) {
+        h += 12;
+      }
+
+      return (h.clamp(0, 23), m.clamp(0, 59));
+    }
+
+    return null;
+  }
+
+  static int? _parseChineseOrArabicInt(String token) {
+    final trimmed = token.trim();
+    if (trimmed.isEmpty) return null;
+    final arabic = int.tryParse(trimmed);
+    if (arabic != null) return arabic;
+
+    const digits = <String, int>{
+      '零': 0,
+      '〇': 0,
+      '一': 1,
+      '二': 2,
+      '两': 2,
+      '三': 3,
+      '四': 4,
+      '五': 5,
+      '六': 6,
+      '七': 7,
+      '八': 8,
+      '九': 9,
+    };
+
+    if (trimmed == '十') return 10;
+    if (trimmed.contains('十')) {
+      final parts = trimmed.split('十');
+      if (parts.length != 2) return null;
+      final tens = parts[0].isEmpty ? 1 : digits[parts[0]];
+      final ones = parts[1].isEmpty ? 0 : digits[parts[1]];
+      if (tens == null || ones == null) return null;
+      return tens * 10 + ones;
+    }
+
+    // 处理如 “零五” 或单字 “八”、“两”
+    if (trimmed.length == 2 &&
+        (trimmed[0] == '零' || trimmed[0] == '〇') &&
+        digits.containsKey(trimmed[1])) {
+      return digits[trimmed[1]];
+    }
+    if (trimmed.length == 1) {
+      return digits[trimmed];
+    }
+    return null;
+  }
+
+  static bool _isValidMonthDay(int month, int day) {
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31;
   }
 
   static DateTime _resolveMonthDay(
@@ -296,27 +563,65 @@ class ChineseNoticeParser {
     }
   }
 
-  /// 提取教室/考场地点（支持川大江安/望江/华西及通用高校教学楼命名）
-  static String? extractLocation(String text) {
-    final m = RegExp(
-      r'((?:江安|望江|华西|东区|西区|南区|北区)?(?:一教|二教|三教|综合楼|基教|文科楼|理科楼|实验楼|机房|[A-Za-z0-9\u4e00-\u9fa5]{1,6}(?:教学楼|教|楼|馆|中心))\s*[A-Za-z]?(?:座|区|栋)?\s*\d{2,4}[A-Za-z]?)',
-    ).firstMatch(text);
-    if (m != null) return m.group(1)?.replaceAll(RegExp(r'\s+'), '').trim();
+  static const _campusPattern =
+      r'(?:(?:江安|望江|华西|东区|西区|南区|北区|南校区|北校区|东校区|西校区|新校区|老校区|本部)(?:校区)?\s*)?';
 
-    final roomTag = RegExp(r'(?:考场|地点|教室)\s*[:：]\s*([^\s，,。；;]{2,20})').firstMatch(text);
+  /// 提取教室/考场地点（支持川大江安/望江/华西及通用高校教学楼命名，兼容分列空格）
+  static String? extractLocation(String text) {
+    // 1. 高置信度：校区 + 常见高校教学楼/综合楼/基教/实验楼 + 座/区/栋 + 房间号
+    final known = RegExp(
+      '($_campusPattern'
+      r'(?:一教|二教|三教|四教|五教|六教|七教|八教|九教|十教|东教|西教|南教|北教|主教|新教|老教|'
+      r'基础教学楼|基教|综合楼|文科楼|理科楼|实验楼|实训楼|公共教学楼|逸夫楼|明德楼|博学楼|致远楼|机房|计算中心)'
+      r'\s*[A-Za-z]?(?:座|区|栋)?\s*[-－]?\s*\d{2,4}[A-Za-z]?)',
+    ).firstMatch(text);
+    if (known != null) {
+      return known.group(1)?.replaceAll(RegExp(r'\s+'), '').trim();
+    }
+
+    // 2. 通用楼栋后缀（如 信息楼B201、明理馆305）
+    final generic = RegExp(
+      '($_campusPattern'
+      r'[\u4e00-\u9fa5A-Za-z0-9]{1,5}(?:教学楼|实验楼|综合楼|办公楼|信息楼|科技楼|教研楼|楼|馆|中心)'
+      r'\s*[A-Za-z]?(?:座|区|栋)?\s*[-－]?\s*\d{2,4}[A-Za-z]?)',
+    ).firstMatch(text);
+    if (generic != null) {
+      return generic.group(1)?.replaceAll(RegExp(r'\s+'), '').trim();
+    }
+
+    // 3. 显式标签（考场/考试地点/地点/教室：xxx）
+    final roomTag =
+        RegExp(r'(?:考场|考试地点|地点|教室)\s*[:：]\s*([^\s，,。；;]{2,24})')
+            .firstMatch(text);
     return roomTag?.group(1)?.trim();
   }
 
-  /// 提取座位号
+  /// 提取座位号（支持 座位18 / 座位18号 / 第18座 / 18号座 / 独立 18号）
   static String? extractSeatNumber(String text) {
-    final m = RegExp(r'(?:座位号?|座号)\s*[:：]?\s*(\d{1,3})\s*号?').firstMatch(text);
-    if (m != null) return '${m.group(1)}号';
-    final shortSeat = RegExp(r'(?<!\d)(\d{1,3})号座').firstMatch(text);
+    final explicit =
+        RegExp(r'(?:座位号?|座号|机位号?|座次)\s*[:：]?\s*第?\s*(\d{1,3})\s*[号座]?')
+            .firstMatch(text);
+    if (explicit != null) return '${explicit.group(1)}号';
+
+    final seatWithWord = RegExp(r'第\s*(\d{1,3})\s*座').firstMatch(text);
+    if (seatWithWord != null) return '${seatWithWord.group(1)}号';
+
+    final shortSeat =
+        RegExp(r'(?<!\d)(\d{1,3})(?:号座|座(?!\d))').firstMatch(text);
     if (shortSeat != null) return '${shortSeat.group(1)}号';
+
+    // 先剔除中文日期中的“X月X号”再匹配独立的“18号”座位号
+    final withoutMonthDay =
+        text.replaceAll(RegExp(r'\d{1,2}\s*月\s*\d{1,2}\s*号'), ' ');
+    final standaloneNum = RegExp(
+      r'(?<![\d月\-/.年])(\d{1,3})号(?![楼教院班前交提截考上下晚早中点分秒:：])',
+    ).firstMatch(withoutMonthDay);
+    if (standaloneNum != null) return '${standaloneNum.group(1)}号';
+
     return null;
   }
 
-  /// 提取课程名（优先《书名号》或【方括号】标注）
+  /// 提取课程名（优先《书名号》、【方括号】或“课程：xxx”标注）
   static String? extractCourseName(String text) {
     final book = RegExp(r'《([^》]{2,24})》').firstMatch(text);
     if (book != null) return book.group(1)?.trim();
@@ -324,10 +629,18 @@ class ChineseNoticeParser {
     final bracket = RegExp(r'【([^】]{2,20})】').firstMatch(text);
     if (bracket != null) {
       final candidate = bracket.group(1)!.trim();
-      if (!candidate.contains('通知') && !candidate.contains('提醒')) {
+      if (!candidate.contains('通知') &&
+          !candidate.contains('提醒') &&
+          !candidate.contains('公告')) {
         return candidate;
       }
     }
+
+    final labeled =
+        RegExp(r'(?:课程名称|课程名|课程|科目)\s*[:：]\s*([^\s，,。；;]{2,24})')
+            .firstMatch(text);
+    if (labeled != null) return labeled.group(1)?.trim();
+
     return null;
   }
 
@@ -339,20 +652,61 @@ class ChineseNoticeParser {
     required TaskKind kind,
   }) {
     var cleaned = text;
-    // 去掉显式日期/时间段、地点、座位，提炼主体标题
+    // 去掉显式日期（含点分日期、中文月日、括号星期）、时间段、地点、座位、行号，提炼主体标题
     cleaned = cleaned.replaceAll(
-      RegExp(r'20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?'),
+      RegExp(r'20\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*[日号]?'),
       ' ',
     );
     cleaned = cleaned.replaceAll(
-      RegExp(r'\d{1,2}\s*[:：]\s*\d{2}(?:\s*[-~至]\s*\d{1,2}\s*[:：]\s*\d{2})?'),
+      RegExp(r'\d{1,2}\s*月\s*\d{1,2}\s*[日号]?'),
       ' ',
     );
-    if (location != null) cleaned = cleaned.replaceAll(location, ' ');
-    if (seat != null) {
-      cleaned = cleaned.replaceAll(RegExp('(?:座位号?|座号)?\\s*[:：]?\\s*$seat'), ' ');
+    cleaned = cleaned.replaceAll(
+      RegExp(r'[\(（]\s*(?:周|星期)[一二三四五六日天]\s*[\)）]'),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'(?<![\d.vV第])\d{1,2}\.\d{1,2}(?![\d.%分学元倍万千小时GMBKmgbk])'),
+      ' ',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'\d{1,2}\s*[:：]\s*\d{2}(?:\s*[-~～至]\s*\d{1,2}\s*[:：]\s*\d{2})?'),
+      ' ',
+    );
+    if (location != null) {
+      cleaned = cleaned.replaceAll(location, ' ');
+      // 兼容 OCR 分列导致的校区与楼栋间空格（如 “江安 综合楼B座302”）
+      final spacedLocationPattern = location
+          .split('')
+          .map(RegExp.escape)
+          .join(r'\s*');
+      cleaned = cleaned.replaceAll(RegExp(spacedLocationPattern), ' ');
     }
-    cleaned = cleaned.replaceAll(RegExp(r'^[0-9]+[、.\s]+'), '');
+    if (seat != null) {
+      final digits = RegExp(r'\d+').firstMatch(seat)?.group(0);
+      if (digits != null) {
+        cleaned = cleaned.replaceAll(
+          RegExp('(?:座位号?|座号|机位号?|座次)\\s*[:：]?\\s*第?\\s*$digits\\s*[号座]?'),
+          ' ',
+        );
+        cleaned = cleaned.replaceAll(RegExp('第\\s*$digits\\s*座'), ' ');
+        cleaned = cleaned.replaceAll(RegExp('(?<!\\d)$digits(?:号座|座|号)'), ' ');
+      } else {
+        cleaned = cleaned.replaceAll(
+          RegExp('(?:座位号?|座号)?\\s*[:：]?\\s*${RegExp.escape(seat)}'),
+          ' ',
+        );
+      }
+    }
+    // 去掉行首表序号（如 "1 ", "2. ", "3、", "(1) "）及孤立标签残留
+    cleaned = cleaned.replaceAll(
+      RegExp(r'^\s*(?:[\(（]\d{1,3}[\)）]\s*|\d{1,3}[、.)\）]\s*|\d{1,3}\s+)'),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'(?:考场|考试地点|地点|教室|座位号?|座号|校区)\s*[:：]?\s*(?=\s|$)'),
+      ' ',
+    );
     cleaned = cleaned.replaceAll(RegExp(r'\s+'), ' ').trim();
 
     if (cleaned.isEmpty) {

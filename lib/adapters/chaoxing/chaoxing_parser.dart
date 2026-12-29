@@ -98,28 +98,137 @@ class ChaoxingParser {
     return courses;
   }
 
+  /// 兜底解析桌面端 `mooc2-ans/visit/courses/list` HTML 课程卡片（当 backclazzdata 返回空时自动启用）
+  static List<CourseItem> parseCourseListHtml(String html, {DateTime? now}) {
+    final doc = html_parser.parse(html);
+    final cards = doc.querySelectorAll('li.course, div.course');
+    final courses = <CourseItem>[];
+    final seenIds = <String>{};
+
+    for (final card in cards) {
+      final courseId = (card.attributes['courseid'] ??
+              card.querySelector('input.courseId')?.attributes['value'] ??
+              '')
+          .trim();
+      final clazzId = (card.attributes['clazzid'] ??
+              card.querySelector('input.clazzId')?.attributes['value'] ??
+              '')
+          .trim();
+      final cpi = (card.attributes['personid'] ??
+              card.querySelector('input.cpi')?.attributes['value'] ??
+              '')
+          .trim();
+      if (courseId.isEmpty || clazzId.isEmpty) continue;
+
+      final stableId = 'chaoxing:$courseId:$clazzId';
+      if (!seenIds.add(stableId)) continue;
+
+      final nameEl = card.querySelector('.course-name') ??
+          card.querySelector('h3 a') ??
+          card.querySelector('.color1');
+      final teacherEl = card.querySelector('p[title]') ??
+          card.querySelector('.line2') ??
+          card.querySelector('.color2');
+
+      final name = (nameEl?.attributes['title'] ?? nameEl?.text ?? '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final teacher = (teacherEl?.attributes['title'] ?? teacherEl?.text ?? '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+
+      courses.add(
+        CourseItem(
+          id: stableId,
+          platform: 'chaoxing',
+          courseId: courseId,
+          clazzId: clazzId,
+          cpi: cpi,
+          name: name.isEmpty ? '未命名课程' : name,
+          teacher: teacher,
+          lastSyncedAt: now,
+        ),
+      );
+    }
+    return courses;
+  }
+
+  /// 第三层兜底：解析旧版 `mooc1.chaoxing.com/visit/courses/list` 页面中的课程链接
+  static List<CourseItem> parseCourseListLegacyHtml(
+    String html, {
+    DateTime? now,
+  }) {
+    final doc = html_parser.parse(html);
+    final links = doc.querySelectorAll('a[href*="courseid="], a[href*="courseId="]');
+    final courses = <CourseItem>[];
+    final seenIds = <String>{};
+
+    for (final a in links) {
+      final href = (a.attributes['href'] ?? '').trim();
+      final uri = Uri.tryParse(href.startsWith('http') ? href : 'https://mooc1.chaoxing.com$href');
+      if (uri == null) continue;
+
+      final courseId =
+          uri.queryParameters['courseid'] ?? uri.queryParameters['courseId'] ?? '';
+      final clazzId =
+          uri.queryParameters['clazzid'] ?? uri.queryParameters['clazzId'] ?? '';
+      final cpi = uri.queryParameters['cpi'] ?? '';
+      if (courseId.isEmpty || clazzId.isEmpty) continue;
+
+      final stableId = 'chaoxing:$courseId:$clazzId';
+      if (!seenIds.add(stableId)) continue;
+
+      final name = (a.attributes['title'] ?? a.text)
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (name.isEmpty) continue;
+
+      courses.add(
+        CourseItem(
+          id: stableId,
+          platform: 'chaoxing',
+          courseId: courseId,
+          clazzId: clazzId,
+          cpi: cpi,
+          name: name,
+          teacher: '',
+          lastSyncedAt: now,
+        ),
+      );
+    }
+    return courses;
+  }
+
   /// 从 `stucoursemiddle` 跳转后的课程页 HTML 一次提取 4 个只读令牌
   static ChaoxingCourseTokens parseCourseTokens(String html) {
     return ChaoxingCourseTokens(
-      enc: _extractHiddenInput(html, 'enc'),
-      openc: _extractHiddenInput(html, 'openc'),
-      workEnc: _extractHiddenInput(html, 'workEnc'),
-      examEnc: _extractHiddenInput(html, 'examEnc'),
+      enc: _extractToken(html, 'enc'),
+      openc: _extractToken(html, 'openc'),
+      workEnc: _extractToken(html, 'workEnc'),
+      examEnc: _extractToken(html, 'examEnc'),
     );
   }
 
-  static String _extractHiddenInput(String html, String fieldId) {
+  /// 从跳转页提取 cpi（当课程列表兜底接口缺少 cpi 时补全）
+  static String extractCpiFromHtml(String html) => _extractToken(html, 'cpi');
+
+  static String _extractToken(String html, String field) {
     final p1 = RegExp(
-      'id="$fieldId"[^>]*value="([^"]*)"',
+      '(?:id|name)=["\']$field["\'][^>]*value=["\']([^"\']*)["\']',
       caseSensitive: false,
     ).firstMatch(html);
-    if (p1 != null) return p1.group(1) ?? '';
+    if (p1 != null && (p1.group(1)?.isNotEmpty ?? false)) return p1.group(1)!;
 
     final p2 = RegExp(
-      'value="([^"]*)"[^>]*id="$fieldId"',
+      'value=["\']([^"\']*)["\'][^>]*(?:id|name)=["\']$field["\']',
       caseSensitive: false,
     ).firstMatch(html);
-    if (p2 != null) return p2.group(1) ?? '';
+    if (p2 != null && (p2.group(1)?.isNotEmpty ?? false)) return p2.group(1)!;
+
+    final js = RegExp(
+      '\\b$field\\s*[:=]\\s*["\']([A-Za-z0-9_\\-]{6,64})["\']',
+    ).firstMatch(html);
+    if (js != null && (js.group(1)?.isNotEmpty ?? false)) return js.group(1)!;
 
     return '';
   }

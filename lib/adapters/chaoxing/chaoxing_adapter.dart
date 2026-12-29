@@ -206,6 +206,10 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
     void Function(AuditLogEntry entry)? onAudit,
   }) async {
     final cookies = _parseCookieMap(cookieHeader);
+    final uid = cookies['_uid'] ?? cookies['UID'] ?? '未知';
+    final fid = cookies['fid'] ?? cookies['spaceFid'] ?? '未知';
+    final keySummary = cookies.keys.take(6).join(',');
+
     final res = await _safeGet(
       uri: Uri.parse(
         'https://mooc1-api.chaoxing.com/mycourse/backclazzdata?view=json&getTchClazzType=1&mcode=',
@@ -213,9 +217,66 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       cookies: cookies,
       userAgent: mobileUa,
       onAudit: onAudit,
-      summary: '拉取课程列表',
+      summary: '拉取课程列表（uid=$uid, fid=$fid, keys=$keySummary）',
     );
-    return ChaoxingParser.parseCourseList(res.body, now: DateTime.now());
+    var courses = ChaoxingParser.parseCourseList(res.body, now: DateTime.now());
+
+    // 兜底 1：桌面端 mooc2-ans/visit/courses/list（我学的课 courseType=1）
+    if (courses.isEmpty) {
+      await Future<void>.delayed(_requestInterval);
+      final htmlRes = await _safeGet(
+        uri: Uri.https(
+          'mooc2-ans.chaoxing.com',
+          '/mooc2-ans/visit/courses/list',
+          {
+            'v': '${DateTime.now().millisecondsSinceEpoch}',
+            'rss': '1',
+            'start': '0',
+            'size': '500',
+            'catalogId': '0',
+            'searchname': '',
+            'courseType': '1',
+          },
+        ),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: 'https://i.chaoxing.com/',
+        onAudit: onAudit,
+        summary: '兜底拉取新版桌面课程页（uid=$uid, fid=$fid）',
+      );
+      courses =
+          ChaoxingParser.parseCourseListHtml(htmlRes.body, now: DateTime.now());
+    }
+
+    // 兜底 2：旧版 mooc1.chaoxing.com/visit/courses/list
+    if (courses.isEmpty) {
+      await Future<void>.delayed(_requestInterval);
+      final legacyRes = await _safeGet(
+        uri: Uri.https(
+          'mooc1.chaoxing.com',
+          '/visit/courses/list',
+          {
+            'v': '${DateTime.now().millisecondsSinceEpoch}',
+            'rss': '1',
+            'start': '0',
+            'size': '500',
+            'catalogId': '0',
+            'searchname': '',
+          },
+        ),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: 'https://i.chaoxing.com/',
+        onAudit: onAudit,
+        summary: '兜底拉取旧版课程页（uid=$uid, fid=$fid）',
+      );
+      courses = ChaoxingParser.parseCourseListLegacyHtml(
+        legacyRes.body,
+        now: DateTime.now(),
+      );
+    }
+
+    return courses;
   }
 
   @override
@@ -229,7 +290,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
     final cookies = _parseCookieMap(cookieHeader);
     final now = DateTime.now();
 
-    // 1. 一次访问课程壳页，同时拿到 enc / openc / workEnc / examEnc
+    // 1. 一次访问课程壳页，同时拿到 enc / openc / workEnc / examEnc（并在缺失时自动补全 cpi）
     final midRes = await _safeGet(
       uri: Uri.https('mooc1.chaoxing.com', '/visit/stucoursemiddle', {
         'courseid': course.courseId,
@@ -244,6 +305,10 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       summary: '读取课程入口令牌（${course.name}）',
     );
     final tokens = ChaoxingParser.parseCourseTokens(midRes.body);
+    final effectiveCpi = course.cpi.isNotEmpty
+        ? course.cpi
+        : (midRes.finalUri.queryParameters['cpi'] ??
+            ChaoxingParser.extractCpiFromHtml(midRes.body));
 
     final tasks = <TaskItem>[];
     final gradeStubs = <GradeItem>[];
@@ -255,7 +320,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
         uri: Uri.https('mooc1.chaoxing.com', '/mooc2/work/list', {
           'courseId': course.courseId,
           'classId': course.clazzId,
-          'cpi': course.cpi,
+          'cpi': effectiveCpi,
           'ut': 's',
           'enc': tokens.workEnc,
         }),
@@ -282,7 +347,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
         uri: Uri.https('mooc1.chaoxing.com', '/mooc2/exam/list', {
           'courseId': course.courseId,
           'classId': course.clazzId,
-          'cpi': course.cpi,
+          'cpi': effectiveCpi,
           'ut': 's',
           'enc': tokens.examEnc,
         }),
@@ -312,7 +377,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
           {
             'courseid': course.courseId,
             'clazzid': course.clazzId,
-            'cpi': course.cpi,
+            'cpi': effectiveCpi,
             'enc': tokens.enc,
             'openc': tokens.openc,
             'fromMiddle': '1',
@@ -346,7 +411,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
           {
             'courseid': course.courseId,
             'clazzid': course.clazzId,
-            'cpi': course.cpi,
+            'cpi': effectiveCpi,
             'ut': 's',
           },
         ),

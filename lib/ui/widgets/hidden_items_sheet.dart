@@ -18,11 +18,22 @@ class HiddenItemsSheet extends StatelessWidget {
 
         return SafeArea(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                Center(
+                  child: Container(
+                    width: 36,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 8),
+                    decoration: BoxDecoration(
+                      color: AppPalette.hairline,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
                 Row(
                   children: [
                     const Expanded(
@@ -37,13 +48,17 @@ class HiddenItemsSheet extends StatelessWidget {
                     ),
                     IconButton(
                       onPressed: () => Navigator.pop(context),
-                      icon: const Icon(Icons.close),
+                      icon: const Icon(Icons.close, size: 20),
+                      visualDensity: VisualDensity.compact,
                     ),
                   ],
                 ),
                 const Text(
                   '被隐藏的作业、考试或成绩不会因重新同步而再次弹出，可随时在这里恢复显示。',
-                  style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: AppPalette.inkSecondary,
+                  ),
                 ),
                 const SizedBox(height: 12),
                 if (hiddenTasks.isEmpty && hiddenGrades.isEmpty)
@@ -62,13 +77,13 @@ class HiddenItemsSheet extends StatelessWidget {
                       shrinkWrap: true,
                       children: [
                         if (hiddenTasks.isNotEmpty) ...[
-                          const Padding(
-                            padding: EdgeInsets.only(bottom: 6),
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
                             child: Text(
-                              '待办与考试',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                              '待办与考试（${hiddenTasks.length}）',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
                                 color: AppPalette.inkSecondary,
                               ),
                             ),
@@ -77,11 +92,23 @@ class HiddenItemsSheet extends StatelessWidget {
                             (t) => ListTile(
                               dense: true,
                               contentPadding: EdgeInsets.zero,
-                              title: Text(t.title,
-                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                              title: Text(
+                                t.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: AppPalette.inkPrimary,
+                                ),
+                              ),
                               subtitle: Text(
                                 '${t.kind.label} · ${t.courseName ?? t.source.label}',
-                                style: const TextStyle(fontSize: 12),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppPalette.inkSecondary,
+                                ),
                               ),
                               trailing: TextButton(
                                 onPressed: () =>
@@ -93,13 +120,13 @@ class HiddenItemsSheet extends StatelessWidget {
                         ],
                         if (hiddenGrades.isNotEmpty) ...[
                           const SizedBox(height: 10),
-                          const Padding(
-                            padding: EdgeInsets.only(bottom: 6),
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
                             child: Text(
-                              '成绩与批阅',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
+                              '成绩与批阅（${hiddenGrades.length}）',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
                                 color: AppPalette.inkSecondary,
                               ),
                             ),
@@ -108,11 +135,23 @@ class HiddenItemsSheet extends StatelessWidget {
                             (g) => ListTile(
                               dense: true,
                               contentPadding: EdgeInsets.zero,
-                              title: Text(g.title,
-                                  maxLines: 1, overflow: TextOverflow.ellipsis),
+                              title: Text(
+                                g.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: AppPalette.inkPrimary,
+                                ),
+                              ),
                               subtitle: Text(
                                 '${g.courseName} · ${g.displayGrade}',
-                                style: const TextStyle(fontSize: 12),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppPalette.inkSecondary,
+                                ),
                               ),
                               trailing: TextButton(
                                 onPressed: () =>

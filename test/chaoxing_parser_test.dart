@@ -50,6 +50,51 @@ void main() {
       expect(courses[1].name, '军事理论');
     });
 
+    test('parses fallback desktop mooc2-ans course list HTML', () {
+      const html = '''
+      <ul class="course-list">
+        <li class="course" courseid="266900369" clazzid="154167627" personid="567399422">
+          <span class="course-name" title="数学分析-1 寇老师班">数学分析-1 寇老师班</span>
+          <p title="吕振超">吕振超</p>
+        </li>
+      </ul>
+      ''';
+      final courses = ChaoxingParser.parseCourseListHtml(html);
+      expect(courses, hasLength(1));
+      expect(courses.first.id, 'chaoxing:266900369:154167627');
+      expect(courses.first.cpi, '567399422');
+      expect(courses.first.name, '数学分析-1 寇老师班');
+      expect(courses.first.teacher, '吕振超');
+    });
+
+    test('parses legacy mooc1 course list links and JS token fallback', () {
+      const legacyHtml = '''
+      <div>
+        <a href="/visit/stucoursemiddle?courseid=267161230&clazzid=154879231&cpi=567399422" title="军事理论">军事理论</a>
+      </div>
+      ''';
+      final courses = ChaoxingParser.parseCourseListLegacyHtml(legacyHtml);
+      expect(courses, hasLength(1));
+      expect(courses.first.id, 'chaoxing:267161230:154879231');
+      expect(courses.first.name, '军事理论');
+
+      const jsHtml = '''
+      <script>
+        var enc = "enc_js_111";
+        var openc = "openc_js_222";
+        var workEnc = "work_js_333";
+        var examEnc = "exam_js_444";
+        var cpi = "567399422";
+      </script>
+      ''';
+      final tokens = ChaoxingParser.parseCourseTokens(jsHtml);
+      expect(tokens.enc, 'enc_js_111');
+      expect(tokens.openc, 'openc_js_222');
+      expect(tokens.workEnc, 'work_js_333');
+      expect(tokens.examEnc, 'exam_js_444');
+      expect(ChaoxingParser.extractCpiFromHtml(jsHtml), '567399422');
+    });
+
     test('extracts all four read-only tokens from course shell HTML', () {
       const html = '''
       <input type="hidden" id="enc" value="enc_aaa" />

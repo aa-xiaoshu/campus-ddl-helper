@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import '../core/brand.dart';
 import '../core/models/task_item.dart';
 
 /// RFC 5545 标准 `.ics` 日历导出服务（支持华为/小米/OPPO/vivo/苹果/Windows 系统日历一键导入）。
 class IcsExportService {
   IcsExportService._();
+
+  static const int _maxLineOctets = 75;
 
   static String generateCalendar(
     List<TaskItem> tasks, {
@@ -12,14 +16,14 @@ class IcsExportService {
     final nowUtc = (generatedAt ?? DateTime.now()).toUtc();
     final dtStamp = _formatUtc(nowUtc);
 
-    final buf = StringBuffer()
-      ..write('BEGIN:VCALENDAR\r\n')
-      ..write('VERSION:2.0\r\n')
-      ..write('PRODID:-//${AppBrand.codename}//Academic DDL Board//ZH\r\n')
-      ..write('CALSCALE:GREGORIAN\r\n')
-      ..write('METHOD:PUBLISH\r\n')
-      ..write('X-WR-CALNAME:${_escape(AppBrand.displayName)}\r\n')
-      ..write('X-WR-TIMEZONE:Asia/Shanghai\r\n');
+    final buf = StringBuffer();
+    _writeLine(buf, 'BEGIN:VCALENDAR');
+    _writeLine(buf, 'VERSION:2.0');
+    _writeLine(buf, 'PRODID:-//${AppBrand.codename}//Academic DDL Board//ZH');
+    _writeLine(buf, 'CALSCALE:GREGORIAN');
+    _writeLine(buf, 'METHOD:PUBLISH');
+    _writeLine(buf, 'X-WR-CALNAME:${_escape(AppBrand.displayName)}');
+    _writeLine(buf, 'X-WR-TIMEZONE:Asia/Shanghai');
 
     final exportable = tasks
         .where((t) => !t.isHidden && !t.status.isDone && t.deadline != null)
@@ -54,38 +58,68 @@ class IcsExportService {
           '原页面：${task.externalUrl}',
       ];
 
-      final uid = '${task.id.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')}@campusddl.local';
+      final uid =
+          '${task.id.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')}@campusddl.local';
 
-      buf
-        ..write('BEGIN:VEVENT\r\n')
-        ..write('UID:$uid\r\n')
-        ..write('DTSTAMP:$dtStamp\r\n')
-        ..write('DTSTART:${_formatUtc(startUtc)}\r\n')
-        ..write('DTEND:${_formatUtc(endUtc)}\r\n')
-        ..write('SUMMARY:${_escape(summary)}\r\n')
-        ..write('DESCRIPTION:${_escape(descParts.join('\n'))}\r\n');
+      _writeLine(buf, 'BEGIN:VEVENT');
+      _writeLine(buf, 'UID:$uid');
+      _writeLine(buf, 'DTSTAMP:$dtStamp');
+      _writeLine(buf, 'DTSTART:${_formatUtc(startUtc)}');
+      _writeLine(buf, 'DTEND:${_formatUtc(endUtc)}');
+      _writeLine(buf, 'SUMMARY:${_escape(summary)}');
+      _writeLine(buf, 'DESCRIPTION:${_escape(descParts.join('\n'))}');
 
       if (task.location != null && task.location!.isNotEmpty) {
-        buf.write('LOCATION:${_escape(task.location!)}\r\n');
+        _writeLine(buf, 'LOCATION:${_escape(task.location!)}');
       }
 
       // 提前 24 小时 + 提前 2 小时双提醒
-      buf
-        ..write('BEGIN:VALARM\r\n')
-        ..write('TRIGGER:-PT24H\r\n')
-        ..write('ACTION:DISPLAY\r\n')
-        ..write('DESCRIPTION:${_escape('距离截止还有 24 小时：$summary')}\r\n')
-        ..write('END:VALARM\r\n')
-        ..write('BEGIN:VALARM\r\n')
-        ..write('TRIGGER:-PT2H\r\n')
-        ..write('ACTION:DISPLAY\r\n')
-        ..write('DESCRIPTION:${_escape('距离截止还有 2 小时：$summary')}\r\n')
-        ..write('END:VALARM\r\n')
-        ..write('END:VEVENT\r\n');
+      _writeLine(buf, 'BEGIN:VALARM');
+      _writeLine(buf, 'TRIGGER:-PT24H');
+      _writeLine(buf, 'ACTION:DISPLAY');
+      _writeLine(buf, 'DESCRIPTION:${_escape('距离截止还有 24 小时：$summary')}');
+      _writeLine(buf, 'END:VALARM');
+      _writeLine(buf, 'BEGIN:VALARM');
+      _writeLine(buf, 'TRIGGER:-PT2H');
+      _writeLine(buf, 'ACTION:DISPLAY');
+      _writeLine(buf, 'DESCRIPTION:${_escape('距离截止还有 2 小时：$summary')}');
+      _writeLine(buf, 'END:VALARM');
+      _writeLine(buf, 'END:VEVENT');
     }
 
-    buf.write('END:VCALENDAR\r\n');
+    _writeLine(buf, 'END:VCALENDAR');
     return buf.toString();
+  }
+
+  /// 按 RFC 5545 Section 3.1 折叠超过 75 UTF-8 字节的内容行（永不截断多字节 UTF-8 字符）
+  static String foldLine(String line) {
+    if (utf8.encode(line).length <= _maxLineOctets) {
+      return line;
+    }
+
+    final out = StringBuffer();
+    var currentBytes = 0;
+
+    for (final rune in line.runes) {
+      final ch = String.fromCharCode(rune);
+      final chBytes = utf8.encode(ch).length;
+
+      if (currentBytes > 0 && currentBytes + chBytes > _maxLineOctets) {
+        out.write('\r\n ');
+        currentBytes = 1; // 续行前导空格占 1 字节
+      }
+
+      out.write(ch);
+      currentBytes += chBytes;
+    }
+
+    return out.toString();
+  }
+
+  static void _writeLine(StringBuffer buf, String line) {
+    buf
+      ..write(foldLine(line))
+      ..write('\r\n');
   }
 
   static String _formatUtc(DateTime dt) {
@@ -100,6 +134,7 @@ class IcsExportService {
         .replaceAll(';', r'\;')
         .replaceAll(',', r'\,')
         .replaceAll('\r\n', r'\n')
+        .replaceAll('\r', r'\n')
         .replaceAll('\n', r'\n');
   }
 }

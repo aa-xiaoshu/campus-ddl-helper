@@ -22,6 +22,53 @@ class AppPalette {
   static const Color calmTealSoft = Color(0xFFF0FDFA);
   static const Color examViolet = Color(0xFF6D28D9);
   static const Color examVioletSoft = Color(0xFFF5F3FF);
+
+  static Color platformFg(String platform) {
+    switch (platform) {
+      case 'chaoxing':
+        return cobaltBrand;
+      case 'yuketang':
+        return calmTeal;
+      case 'zhihuishu':
+        return examViolet;
+      case 'ocr_import':
+        return urgencyAmber;
+      default:
+        return inkSecondary;
+    }
+  }
+
+  static Color platformBg(String platform) {
+    switch (platform) {
+      case 'chaoxing':
+        return cobaltSoft;
+      case 'yuketang':
+        return calmTealSoft;
+      case 'zhihuishu':
+        return examVioletSoft;
+      case 'ocr_import':
+        return urgencyAmberSoft;
+      default:
+        return paperCanvas;
+    }
+  }
+
+  static String platformName(String platform) {
+    switch (platform) {
+      case 'chaoxing':
+        return '学习通';
+      case 'yuketang':
+        return '雨课堂';
+      case 'zhihuishu':
+        return '知到';
+      case 'ocr_import':
+        return '识图';
+      case 'text_parse':
+        return '文字';
+      default:
+        return '手动';
+    }
+  }
 }
 
 ThemeData buildAppTheme() {
@@ -43,9 +90,10 @@ ThemeData buildAppTheme() {
       elevation: 0,
       scrolledUnderElevation: 0.5,
       surfaceTintColor: Colors.transparent,
+      titleSpacing: 16,
       titleTextStyle: TextStyle(
         color: AppPalette.inkPrimary,
-        fontSize: 20,
+        fontSize: 19,
         fontWeight: FontWeight.w700,
         letterSpacing: -0.3,
       ),
@@ -63,7 +111,7 @@ ThemeData buildAppTheme() {
       backgroundColor: AppPalette.surfaceCard,
       indicatorColor: AppPalette.cobaltSoft,
       elevation: 0,
-      height: 66,
+      height: 64,
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return TextStyle(
@@ -76,9 +124,45 @@ ThemeData buildAppTheme() {
     chipTheme: ChipThemeData(
       backgroundColor: AppPalette.surfaceCard,
       selectedColor: AppPalette.cobaltSoft,
+      checkmarkColor: AppPalette.cobaltBrand,
       side: const BorderSide(color: AppPalette.hairline),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 3),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-      labelStyle: const TextStyle(fontSize: 13, color: AppPalette.inkPrimary),
+      labelStyle: const TextStyle(
+        fontSize: 12.5,
+        fontWeight: FontWeight.w500,
+        color: AppPalette.inkPrimary,
+      ),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: AppPalette.surfaceCard,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: AppPalette.surfaceCard,
+      isDense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: AppPalette.hairline),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: AppPalette.hairline),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(10),
+        borderSide: const BorderSide(color: AppPalette.cobaltBrand, width: 1.4),
+      ),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
     ),
     dividerTheme: const DividerThemeData(
       color: AppPalette.hairline,

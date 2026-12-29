@@ -24,6 +24,7 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
   double _progress = 0;
   String _currentUrl = ZhihuishuShortcut.webHomeUrl;
   bool _extracting = false;
+  bool _canGoBack = false;
 
   @override
   void initState() {
@@ -35,12 +36,31 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
           onProgress: (p) {
             if (mounted) setState(() => _progress = p / 100.0);
           },
-          onPageFinished: (url) {
-            _currentUrl = url;
+          onPageFinished: (url) async {
+            final back = await _webCtrl.canGoBack();
+            if (mounted) {
+              setState(() {
+                _currentUrl = url;
+                _canGoBack = back;
+              });
+            }
           },
         ),
       )
       ..loadRequest(Uri.parse(ZhihuishuShortcut.webHomeUrl));
+  }
+
+  Future<void> _goBack() async {
+    if (await _webCtrl.canGoBack()) {
+      await _webCtrl.goBack();
+      final back = await _webCtrl.canGoBack();
+      if (mounted) setState(() => _canGoBack = back);
+    }
+  }
+
+  void _openQuickUrl(String url) {
+    setState(() => _currentUrl = url);
+    _webCtrl.loadRequest(Uri.parse(url));
   }
 
   Future<void> _extractVisiblePage() async {
@@ -65,10 +85,14 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
       );
 
       if (!mounted) return;
-      if (snapshot.courses.isEmpty && snapshot.drafts.isEmpty) {
+      if (snapshot.courses.isEmpty &&
+          snapshot.drafts.isEmpty &&
+          snapshot.grades.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('当前页面未识别到课程进度或截止时间，请先登录并进入「我的课程」或「作业/考试」列表页再试。'),
+            content: Text(
+              '当前页面未识别到课程进度、截止时间或成绩，请先登录并进入「我的课程」「翻转课」或「作业/考试」列表页再试。',
+            ),
           ),
         );
         return;
@@ -80,13 +104,22 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
         builder: (_) => _ZhihuishuImportSheet(
           snapshot: snapshot,
           onConfirm: () async {
+            final hasImportable =
+                snapshot.courses.isNotEmpty || snapshot.drafts.isNotEmpty;
+            if (!hasImportable) {
+              Navigator.pop(context);
+              return;
+            }
             final res = await widget.controller.importZhihuishuSnapshot(snapshot);
             if (!mounted) return;
             Navigator.pop(context);
+            final gradeHint = snapshot.grades.isNotEmpty
+                ? '（同时预览 ${snapshot.grades.length} 条本页成绩/提交状态）'
+                : '';
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text(
-                  '已从当前页导入 ${res.coursesImported} 门知到课程、${res.tasksImported} 条作业/考试 DDL',
+                  '已从当前页导入 ${res.coursesImported} 门知到课程、${res.tasksImported} 条作业/考试 DDL$gradeHint',
                 ),
               ),
             );
@@ -103,12 +136,42 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
     }
   }
 
+  Widget _buildQuickChip({
+    required String label,
+    required String url,
+    required bool selected,
+  }) {
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      onSelected: (_) => _openQuickUrl(url),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final isHike = _currentUrl.contains('hike.zhihuishu.com');
+    final isStudyH5 = _currentUrl.contains('studyh5.zhihuishu.com') ||
+        _currentUrl.contains('onlineh5.zhihuishu.com');
+    final isLogin = _currentUrl.contains('passport.zhihuishu.com');
+    final isWebHome = !isHike && !isStudyH5 && !isLogin;
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('知到 / 智慧树'),
+        title: const Text('知到 / 智慧树', overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(
+            tooltip: '页面返回',
+            visualDensity: VisualDensity.compact,
+            onPressed: _canGoBack ? _goBack : null,
+            icon: const Icon(Icons.arrow_back_ios_new, size: 18),
+          ),
+          IconButton(
+            tooltip: '刷新页面',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => _webCtrl.reload(),
+            icon: const Icon(Icons.refresh, size: 20),
+          ),
           TextButton.icon(
             onPressed: _extracting ? null : _extractVisiblePage,
             icon: _extracting
@@ -138,25 +201,28 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
-                  ActionChip(
-                    label: const Text('我的课程'),
-                    onPressed: () => _webCtrl.loadRequest(
-                      Uri.parse(ZhihuishuShortcut.webHomeUrl),
-                    ),
+                  _buildQuickChip(
+                    label: '我的课程',
+                    url: ZhihuishuShortcut.webHomeUrl,
+                    selected: isWebHome,
                   ),
                   const SizedBox(width: 8),
-                  ActionChip(
-                    label: const Text('手机端首页'),
-                    onPressed: () => _webCtrl.loadRequest(
-                      Uri.parse(ZhihuishuShortcut.mobileHomeUrl),
-                    ),
+                  _buildQuickChip(
+                    label: '翻转课',
+                    url: ZhihuishuShortcut.hikeHomeUrl,
+                    selected: isHike,
                   ),
                   const SizedBox(width: 8),
-                  ActionChip(
-                    label: const Text('账号登录'),
-                    onPressed: () => _webCtrl.loadRequest(
-                      Uri.parse(ZhihuishuShortcut.loginUrl),
-                    ),
+                  _buildQuickChip(
+                    label: '手机端',
+                    url: ZhihuishuShortcut.studyH5Url,
+                    selected: isStudyH5,
+                  ),
+                  const SizedBox(width: 8),
+                  _buildQuickChip(
+                    label: '登录',
+                    url: ZhihuishuShortcut.loginUrl,
+                    selected: isLogin,
                   ),
                 ],
               ),
@@ -180,6 +246,9 @@ class _ZhihuishuImportSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final hasImportable =
+        snapshot.courses.isNotEmpty || snapshot.drafts.isNotEmpty;
+
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
@@ -193,7 +262,7 @@ class _ZhihuishuImportSheet extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             const Text(
-              '以下内容全部来自当前屏幕可见文字（零后台抓包），确认后合并到你的本地看板：',
+              '以下内容全部来自当前屏幕可见文字（零后台抓包、零 AES 逆向），确认后合并到你的本地看板：',
               style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
             ),
             const SizedBox(height: 12),
@@ -215,11 +284,15 @@ class _ZhihuishuImportSheet extends StatelessWidget {
                       (c) => ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.menu_book_outlined,
-                            color: AppPalette.cobaltBrand),
+                        leading: const Icon(
+                          Icons.menu_book_outlined,
+                          color: AppPalette.cobaltBrand,
+                        ),
                         title: Text(c.name),
                         trailing: Text(
-                          '${c.completedTasks}/${c.totalTasks}',
+                          c.totalTasks == 100
+                              ? '${c.completedTasks}%'
+                              : '${c.completedTasks}/${c.totalTasks}',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -256,6 +329,43 @@ class _ZhihuishuImportSheet extends StatelessWidget {
                       ),
                     ),
                   ],
+                  if (snapshot.grades.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Text(
+                      '本页可见成绩与提交状态（${snapshot.grades.length} 条）',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: AppPalette.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    ...snapshot.grades.map(
+                      (g) => ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          g.hasNumericScore
+                              ? Icons.grade_outlined
+                              : Icons.task_alt_outlined,
+                          color: g.hasNumericScore
+                              ? AppPalette.calmTeal
+                              : AppPalette.inkSecondary,
+                        ),
+                        title: Text(g.title),
+                        subtitle: Text(g.courseName),
+                        trailing: Text(
+                          g.displayGrade,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: g.hasNumericScore
+                                ? AppPalette.calmTeal
+                                : AppPalette.inkSecondary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -264,7 +374,7 @@ class _ZhihuishuImportSheet extends StatelessWidget {
               width: double.infinity,
               child: FilledButton(
                 onPressed: onConfirm,
-                child: const Text('确认导入到本地看板'),
+                child: Text(hasImportable ? '确认导入到本地看板' : '关闭预览'),
               ),
             ),
           ],

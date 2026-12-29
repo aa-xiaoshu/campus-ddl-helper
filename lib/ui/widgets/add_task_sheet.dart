@@ -36,6 +36,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   // Tab 3: 纯离线 OCR 识图建卡（0 API Key）
   final _ocrService = OfflineOcrService();
   final _imagePicker = ImagePicker();
+  final _ocrRawTextCtrl = TextEditingController();
   bool _isRunningOcr = false;
   String? _ocrError;
   List<_EditableDraft> _ocrDrafts = [];
@@ -55,6 +56,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     _seatCtrl.dispose();
     _noteCtrl.dispose();
     _pasteCtrl.dispose();
+    _ocrRawTextCtrl.dispose();
     super.dispose();
   }
 
@@ -125,10 +127,14 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       });
       final res = await _ocrService.recognizeImageFile(file.path);
       if (!mounted) return;
+      final joinedRaw = res.rawRows.join('\n').trim();
+      _ocrRawTextCtrl.text = joinedRaw;
       setState(() {
         _ocrDrafts = res.drafts.map((d) => _EditableDraft(draft: d)).toList();
-        if (_ocrDrafts.isEmpty) {
+        if (joinedRaw.isEmpty) {
           _ocrError = '未在图片中识别到有效文字，可换一张更清晰的截图重试。';
+        } else if (_ocrDrafts.isEmpty) {
+          _ocrError = '已识别出原文，可在下方微调错字或日期后点「重新解析文本」。';
         }
       });
     } catch (e) {
@@ -143,11 +149,30 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     }
   }
 
+  void _reparseOcrRawText() {
+    final raw = _ocrRawTextCtrl.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _ocrDrafts = [];
+        _ocrError = '识别原文为空，请先选图或在输入框内补充文字。';
+      });
+      return;
+    }
+    final drafts = ChineseNoticeParser.parseMultiLineText(raw);
+    setState(() {
+      _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+      _ocrError = drafts.isEmpty
+          ? '未能从当前文本解析出待办，请检查日期或换行格式后再试。'
+          : null;
+    });
+  }
+
   Future<void> _importSelectedDrafts(
     List<_EditableDraft> list,
     TaskSource source,
   ) async {
-    final selected = list.where((e) => e.selected).map((e) => e.toDraft()).toList();
+    final selected =
+        list.where((e) => e.selected).map((e) => e.toDraft()).toList();
     if (selected.isEmpty) return;
     final count = await widget.controller.importDrafts(selected, source: source);
     if (!mounted) return;
@@ -163,7 +188,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SizedBox(
-        height: MediaQuery.of(context).size.height * 0.84,
+        height: MediaQuery.of(context).size.height * 0.85,
         child: Column(
           children: [
             const SizedBox(height: 10),
@@ -224,7 +249,6 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             hintText: _kind == TaskKind.exam
                 ? '如：数学分析-1 期末考试'
                 : '如：微信群布置的实验报告',
-            border: const OutlineInputBorder(),
           ),
         ),
         const SizedBox(height: 12),
@@ -233,19 +257,34 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           decoration: const InputDecoration(
             labelText: '所属课程 / 标签（可选）',
             hintText: '如：计算机系统导论 / 社团 / 竞赛',
-            border: OutlineInputBorder(),
           ),
         ),
         const SizedBox(height: 12),
-        OutlinedButton.icon(
-          onPressed: _pickDateTime,
-          icon: const Icon(Icons.schedule),
-          label: Text(
-            _deadline == null
-                ? (_kind == TaskKind.exam ? '选择考试开始时间' : '选择截止时间（DDL）')
-                : '${_deadline!.year}-${_deadline!.month.toString().padLeft(2, '0')}-${_deadline!.day.toString().padLeft(2, '0')} '
-                    '${_deadline!.hour.toString().padLeft(2, '0')}:${_deadline!.minute.toString().padLeft(2, '0')}',
-          ),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _pickDateTime,
+                icon: const Icon(Icons.schedule, size: 18),
+                label: Text(
+                  _deadline == null
+                      ? (_kind == TaskKind.exam ? '选择考试开始时间' : '选择截止时间（DDL）')
+                      : '${_deadline!.year}-${_deadline!.month.toString().padLeft(2, '0')}-${_deadline!.day.toString().padLeft(2, '0')} '
+                          '${_deadline!.hour.toString().padLeft(2, '0')}:${_deadline!.minute.toString().padLeft(2, '0')}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            if (_deadline != null) ...[
+              const SizedBox(width: 6),
+              IconButton(
+                tooltip: '清除时间',
+                onPressed: () => setState(() => _deadline = null),
+                icon: const Icon(Icons.close, size: 18),
+              ),
+            ],
+          ],
         ),
         if (_kind == TaskKind.exam) ...[
           const SizedBox(height: 12),
@@ -258,7 +297,6 @@ class _AddTaskSheetState extends State<AddTaskSheet>
                   decoration: const InputDecoration(
                     labelText: '考场 / 教室',
                     hintText: '如：江安一教A座302',
-                    border: OutlineInputBorder(),
                   ),
                 ),
               ),
@@ -269,7 +307,6 @@ class _AddTaskSheetState extends State<AddTaskSheet>
                   decoration: const InputDecoration(
                     labelText: '座位号',
                     hintText: '如：18号',
-                    border: OutlineInputBorder(),
                   ),
                 ),
               ),
@@ -283,7 +320,6 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           decoration: const InputDecoration(
             labelText: '备注（可选）',
             hintText: '如：提交到班委邮箱 / 开卷可带纸质笔记',
-            border: OutlineInputBorder(),
           ),
         ),
         const SizedBox(height: 18),
@@ -308,22 +344,25 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           controller: _pasteCtrl,
           maxLines: 5,
           decoration: const InputDecoration(
-            hintText: '示例：\n《数学分析-1》期末考试 2027-01-08 08:30-10:30 江安一教A座302 座位18号\n本周五晚23:59前交《计算机网络》实验报告',
-            border: OutlineInputBorder(),
+            hintText:
+                '示例：\n《数学分析-1》期末考试 2027-01-08 08:30-10:30 江安一教A座302 座位18号\n本周五晚23:59前交《计算机网络》实验报告',
           ),
         ),
         const SizedBox(height: 10),
         FilledButton.tonalIcon(
           onPressed: _runLocalTextParse,
-          icon: const Icon(Icons.auto_fix_high),
+          icon: const Icon(Icons.auto_fix_high, size: 18),
           label: const Text('本地解析生成待办卡片'),
         ),
         if (_textDrafts.isNotEmpty) ...[
           const SizedBox(height: 14),
-          ..._textDrafts.map((item) => _DraftPreviewCard(
-                item: item,
-                onChanged: () => setState(() {}),
-              )),
+          ..._textDrafts.map(
+            (item) => _DraftPreviewCard(
+              key: ObjectKey(item),
+              item: item,
+              onChanged: () => setState(() {}),
+            ),
+          ),
           const SizedBox(height: 12),
           FilledButton(
             onPressed: () =>
@@ -353,8 +392,12 @@ class _AddTaskSheetState extends State<AddTaskSheet>
                 onPressed: _isRunningOcr
                     ? null
                     : () => _runOfflineOcr(ImageSource.gallery),
-                icon: const Icon(Icons.photo_library_outlined),
-                label: const Text('从相册选截图'),
+                icon: const Icon(Icons.photo_library_outlined, size: 18),
+                label: const Text(
+                  '从相册选截图',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -363,8 +406,12 @@ class _AddTaskSheetState extends State<AddTaskSheet>
                 onPressed: _isRunningOcr
                     ? null
                     : () => _runOfflineOcr(ImageSource.camera),
-                icon: const Icon(Icons.camera_alt_outlined),
-                label: const Text('拍照识别'),
+                icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                label: const Text(
+                  '拍照识别',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ),
           ],
@@ -380,16 +427,86 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             ),
           ),
         ],
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppPalette.paperCanvas,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: AppPalette.hairline),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(
+                    Icons.text_snippet_outlined,
+                    size: 16,
+                    color: AppPalette.inkSecondary,
+                  ),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '识别原文（可微调错字或日期后重解析）',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppPalette.inkPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _ocrRawTextCtrl,
+                minLines: 3,
+                maxLines: 6,
+                style: const TextStyle(fontSize: 13, height: 1.4),
+                decoration: const InputDecoration(
+                  hintText: '离线识图后的原文会显示在这里；若有个别错字（如 0/O 或日期断开），可直接修改后点击下方按钮重新解析…',
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: _isRunningOcr ? null : _reparseOcrRawText,
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    label: const Text('重新解析文本'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
         if (_ocrError != null) ...[
-          const SizedBox(height: 14),
-          Text(_ocrError!, style: const TextStyle(color: AppPalette.urgencyRed)),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppPalette.urgencyRedSoft,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              _ocrError!,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: AppPalette.urgencyRed,
+              ),
+            ),
+          ),
         ],
         if (_ocrDrafts.isNotEmpty) ...[
           const SizedBox(height: 14),
-          ..._ocrDrafts.map((item) => _DraftPreviewCard(
-                item: item,
-                onChanged: () => setState(() {}),
-              )),
+          ..._ocrDrafts.map(
+            (item) => _DraftPreviewCard(
+              key: ObjectKey(item),
+              item: item,
+              onChanged: () => setState(() {}),
+            ),
+          ),
           const SizedBox(height: 12),
           FilledButton(
             onPressed: () =>
@@ -435,7 +552,11 @@ class _EditableDraft {
 }
 
 class _DraftPreviewCard extends StatelessWidget {
-  const _DraftPreviewCard({required this.item, required this.onChanged});
+  const _DraftPreviewCard({
+    super.key,
+    required this.item,
+    required this.onChanged,
+  });
 
   final _EditableDraft item;
   final VoidCallback onChanged;
@@ -451,12 +572,13 @@ class _DraftPreviewCard extends StatelessWidget {
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       child: Padding(
-        padding: const EdgeInsets.all(10),
+        padding: const EdgeInsets.fromLTRB(4, 10, 10, 10),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Checkbox(
               value: item.selected,
+              visualDensity: VisualDensity.compact,
               onChanged: (v) {
                 item.selected = v ?? false;
                 onChanged();
@@ -470,23 +592,30 @@ class _DraftPreviewCard extends StatelessWidget {
                     initialValue: item.title,
                     onChanged: (v) => item.title = v,
                     style: const TextStyle(
-                      fontSize: 14.5,
+                      fontSize: 14,
                       fontWeight: FontWeight.w600,
+                      color: AppPalette.inkPrimary,
                     ),
                     decoration: const InputDecoration(
                       isDense: true,
+                      filled: false,
                       border: InputBorder.none,
-                      contentPadding: EdgeInsets.zero,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      contentPadding: EdgeInsets.symmetric(vertical: 2),
                     ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 6),
                   Wrap(
-                    spacing: 8,
-                    runSpacing: 4,
+                    spacing: 6,
+                    runSpacing: 6,
                     children: [
                       ChoiceChip(
                         label: Text(item.kind.label),
                         selected: true,
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         onSelected: (_) {
                           item.kind = item.kind == TaskKind.exam
                               ? TaskKind.assignment
@@ -494,12 +623,26 @@ class _DraftPreviewCard extends StatelessWidget {
                           onChanged();
                         },
                       ),
-                      Chip(label: Text(dueText)),
+                      Chip(
+                        label: Text(dueText),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
                       if (item.location != null && item.location!.isNotEmpty)
-                        Chip(label: Text(item.location!)),
+                        Chip(
+                          label: Text(item.location!),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                        ),
                       if (item.seatNumber != null &&
                           item.seatNumber!.isNotEmpty)
-                        Chip(label: Text('座 ${item.seatNumber!}')),
+                        Chip(
+                          label: Text('座 ${item.seatNumber!}'),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                        ),
                     ],
                   ),
                 ],

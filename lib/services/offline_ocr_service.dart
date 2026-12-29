@@ -16,7 +16,12 @@ class OfflineOcrResult {
 /// 使用 google_mlkit_text_recognition 内嵌中文模型 + 坐标分行聚类还原表格/通知结构。
 class OfflineOcrService {
   Future<OfflineOcrResult> recognizeImageFile(String filePath) async {
-    final inputImage = InputImage.fromFilePath(filePath);
+    final trimmedPath = filePath.trim();
+    if (trimmedPath.isEmpty) {
+      return const OfflineOcrResult(rawRows: [], drafts: []);
+    }
+
+    final inputImage = InputImage.fromFilePath(trimmedPath);
     final recognizer = TextRecognizer(script: TextRecognitionScript.chinese);
 
     try {
@@ -24,10 +29,20 @@ class OfflineOcrService {
       final blocks = <OcrTextBlock>[];
       for (final block in recognized.blocks) {
         for (final line in block.lines) {
+          final cleanedText = line.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+          if (cleanedText.isEmpty) continue;
+
           final box = line.boundingBox;
+          if (!box.left.isFinite ||
+              !box.top.isFinite ||
+              !box.right.isFinite ||
+              !box.bottom.isFinite) {
+            continue;
+          }
+
           blocks.add(
             OcrTextBlock(
-              text: line.text,
+              text: cleanedText,
               left: box.left,
               top: box.top,
               right: box.right,
@@ -37,8 +52,26 @@ class OfflineOcrService {
         }
       }
 
+      if (blocks.isEmpty) {
+        return const OfflineOcrResult(rawRows: [], drafts: []);
+      }
+
+      // 确定性排序，避免不同设备 MLKit 返回顺序抖动导致行聚类不稳定
+      blocks.sort((a, b) {
+        final topCmp = a.top.compareTo(b.top);
+        if (topCmp != 0) return topCmp;
+        final leftCmp = a.left.compareTo(b.left);
+        if (leftCmp != 0) return leftCmp;
+        final bottomCmp = a.bottom.compareTo(b.bottom);
+        if (bottomCmp != 0) return bottomCmp;
+        return a.text.compareTo(b.text);
+      });
+
       final rows = ChineseNoticeParser.clusterBlocksIntoRows(blocks);
-      final drafts = ChineseNoticeParser.parseFromOcrBlocks(blocks);
+      if (rows.isEmpty) {
+        return const OfflineOcrResult(rawRows: [], drafts: []);
+      }
+      final drafts = ChineseNoticeParser.parseMultiLineText(rows.join('\n'));
       return OfflineOcrResult(rawRows: rows, drafts: drafts);
     } finally {
       await recognizer.close();

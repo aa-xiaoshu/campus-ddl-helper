@@ -306,6 +306,9 @@ class AppController extends ChangeNotifier {
     if (incomingTasks.isNotEmpty) {
       await _db.upsertTasksPreservingFlags(incomingTasks);
     }
+    if (snapshot.grades.isNotEmpty) {
+      await _db.upsertGradeStubsPreservingCache(snapshot.grades);
+    }
     await _reloadFromDb();
     notifyListeners();
     return ZhihuishuImportSummary(
@@ -431,7 +434,9 @@ class AppController extends ChangeNotifier {
       }
 
       await _reloadFromDb();
-      statusBanner = '学习通同步完成（${activeCourses.length} 门课程）';
+      statusBanner = activeCourses.isEmpty
+          ? '学习通同步完成（0 门课程，可在「工具」页审计日志核对登录的 uid/fid 是否为绑课账号）'
+          : '学习通同步完成（${activeCourses.length} 门课程）';
     } on SessionExpiredException catch (e) {
       lastError = e.message;
       hasChaoxingSession = false;
