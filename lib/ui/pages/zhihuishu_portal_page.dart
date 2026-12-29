@@ -262,7 +262,7 @@ class _ZhihuishuImportSheet extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             const Text(
-              '以下内容全部来自当前屏幕可见文字（零后台抓包、零 AES 逆向），确认后合并到你的本地看板：',
+              '确认后将以下内容合并到你的待办与课程看板：',
               style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
             ),
             const SizedBox(height: 12),

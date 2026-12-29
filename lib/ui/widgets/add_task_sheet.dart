@@ -336,7 +336,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '把微信 / QQ / 钉钉群里的作业或考试通知粘贴到下方，纯本地解析时间、考场与关键词（不自动读剪贴板，不联网）。',
+          '把微信 / QQ / 钉钉群里的作业或考试通知粘贴到下方，自动识别时间、考场和课程。',
           style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
         ),
         const SizedBox(height: 10),
@@ -381,7 +381,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '纯本地中文离线识图（0 API Key、断网可用）：选择考试表、课表或群聊截图，按坐标分行转成统一格式的待办/考试卡片。',
+          '选择考试表、课表或群聊截图，离线识别文字并生成待办卡片。',
           style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
         ),
         const SizedBox(height: 12),

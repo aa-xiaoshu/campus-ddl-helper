@@ -171,7 +171,7 @@ class _ChaoxingLoginPageState extends State<ChaoxingLoginPage> {
             color: AppPalette.cobaltSoft,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             child: const Text(
-              '请使用平时上课的同一账号登录；若课程在学校学号下，可点右上角菜单切换「单位/学号登录」。本应用不记录密码。',
+              '请使用平时上课的同一账号登录；若课程在学校学号下，可点右上角菜单切换「单位/学号登录」。',
               style: TextStyle(fontSize: 12, color: AppPalette.cobaltBrand),
             ),
           ),

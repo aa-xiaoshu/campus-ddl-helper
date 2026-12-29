@@ -933,7 +933,7 @@ class _EmptyAgendaState extends StatelessWidget {
               hasActiveFilter
                   ? '可以切换来源标签或清空搜索关键词查看全部待办。'
                   : (hasSession
-                      ? '下拉可重新只读同步，或点右下角「+」手动添加考试与群通知。'
+                      ? '下拉可刷新同步，或点右下角「+」添加考试与待办。'
                       : '可以去「工具」页连接学习通/雨课堂，或直接点右下角「+」手动新建 / 粘贴文字 / 离线识图导入。'),
               textAlign: TextAlign.center,
               style: const TextStyle(

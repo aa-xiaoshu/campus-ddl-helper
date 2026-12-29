@@ -9,7 +9,7 @@ class ZhihuishuShortcut {
   static const String studyH5Url = 'https://studyh5.zhihuishu.com/';
   static const String mobileHomeUrl = studyH5Url;
   static const String loginUrl = 'https://passport.zhihuishu.com/login';
-  static const String displayName = '知到 / 智慧树（官方网页 + 本页提取）';
+  static const String displayName = '知到 / 智慧树';
   static const String complianceNote =
-      '零 AES 逆向风险：在内置官方网页（含共享课、翻转课与手机端）登录后，随时点右上角「提取本页」把屏幕可见的课程进度、作业/考试 DDL 与成绩预览同步到看板。';
+      '打开网页登录后，点右上角「提取本页」即可把课程与待办导入看板';
 }

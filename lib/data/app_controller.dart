@@ -394,7 +394,7 @@ class AppController extends ChangeNotifier {
 
     isSyncing = true;
     lastError = null;
-    statusBanner = '正在低频只读同步学习通课程…';
+    statusBanner = '正在同步学习通课程…';
     notifyListeners();
 
     try {
@@ -465,7 +465,7 @@ class AppController extends ChangeNotifier {
     _yuketang.host = yuketangHost;
     isSyncing = true;
     lastError = null;
-    statusBanner = '正在低频只读同步雨课堂课程…';
+    statusBanner = '正在同步雨课堂课程…';
     notifyListeners();
 
     try {

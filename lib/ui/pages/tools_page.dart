@@ -117,7 +117,7 @@ class ToolsPage extends StatelessWidget {
               const Padding(
                 padding: EdgeInsets.only(left: 2, bottom: 8),
                 child: Text(
-                  '学习平台连接（纯本地只读，零服务器中转）',
+                  '学习平台',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
@@ -142,8 +142,8 @@ class ToolsPage extends StatelessWidget {
                           style: TextStyle(fontWeight: FontWeight.w600)),
                       subtitle: Text(
                         controller.hasChaoxingSession
-                            ? '已连接（会话加密保存在本机 Android Keystore）'
-                            : '打开学习通官方登录页，登录后自动读取本机只读会话',
+                            ? '已连接'
+                            : '登录以同步课程、作业 DDL 与成绩',
                       ),
                       trailing: FilledButton.tonal(
                         onPressed: () async {
@@ -170,13 +170,13 @@ class ToolsPage extends StatelessWidget {
                               onPressed: controller.isSyncing
                                   ? null
                                   : () => controller.syncChaoxing(),
-                              child: const Text('立即只读同步'),
+                              child: const Text('立即同步'),
                             ),
                             const SizedBox(width: 10),
                             TextButton(
                               onPressed: controller.disconnectChaoxing,
                               child: const Text(
-                                '退出并清除会话',
+                                '退出登录',
                                 style: TextStyle(color: AppPalette.urgencyRed),
                               ),
                             ),
@@ -199,8 +199,8 @@ class ToolsPage extends StatelessWidget {
                           style: TextStyle(fontWeight: FontWeight.w600)),
                       subtitle: Text(
                         controller.hasYuketangSession
-                            ? '已连接（$yktHostLabel · 纯 JSON 只读同步）'
-                            : '支持长江雨课堂、标准版与荷塘雨课堂，官方网页登录后纯 JSON 只读同步',
+                            ? '已连接 · $yktHostLabel'
+                            : '支持长江雨课堂、标准版与荷塘雨课堂',
                       ),
                       trailing: FilledButton.tonal(
                         onPressed: () async {
@@ -232,13 +232,13 @@ class ToolsPage extends StatelessWidget {
                               onPressed: controller.isSyncing
                                   ? null
                                   : () => controller.syncYuketang(),
-                              child: const Text('立即只读同步'),
+                              child: const Text('立即同步'),
                             ),
                             const SizedBox(width: 10),
                             TextButton(
                               onPressed: controller.disconnectYuketang,
                               child: const Text(
-                                '退出并清除会话',
+                                '退出登录',
                                 style: TextStyle(color: AppPalette.urgencyRed),
                               ),
                             ),
@@ -247,7 +247,7 @@ class ToolsPage extends StatelessWidget {
                       ),
                     const Divider(),
 
-                    // 知到 / 智慧树（官方网页 + 本页可视内容零逆向提取）
+                    // 知到 / 智慧树
                     ListTile(
                       leading: const Icon(Icons.public,
                           color: AppPalette.examViolet),
@@ -272,77 +272,132 @@ class ToolsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
 
-              // 3. 本地只读请求审计日志
-              const Padding(
-                padding: EdgeInsets.only(left: 2, bottom: 8),
-                child: Text(
-                  '本地只读请求审计日志（合规透明）',
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w700,
-                    color: AppPalette.inkSecondary,
-                  ),
-                ),
-              ),
+              // 3. 同步日志 & 关于与隐私说明（集中在一处）
               Card(
-                child: controller.auditLogs.isEmpty
-                    ? const Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Text(
-                          '暂无请求记录。本应用所有平台同步均为低频 GET 只读请求，且每次请求都会记录在这里供你核查。',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: AppPalette.inkMuted,
-                          ),
-                        ),
-                      )
-                    : ListView.separated(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        itemCount: controller.auditLogs.take(15).length,
-                        separatorBuilder: (_, __) => const Divider(),
-                        itemBuilder: (context, index) {
-                          final log = controller.auditLogs[index];
-                          final t = log.timestamp;
-                          final ts =
-                              '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
-                          return ListTile(
-                            dense: true,
-                            leading: Icon(
-                              log.trippedCircuitBreaker
-                                  ? Icons.warning_amber_rounded
-                                  : Icons.verified_user_outlined,
-                              size: 18,
-                              color: log.trippedCircuitBreaker
-                                  ? AppPalette.urgencyRed
-                                  : AppPalette.calmTeal,
-                            ),
-                            title: Text(
-                              '[${log.platform}] ${log.method} ${log.summary}',
-                              style: const TextStyle(fontSize: 13),
-                            ),
-                            subtitle: Text(
-                              '$ts · HTTP ${log.statusCode} · ${log.endpoint}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 11.5),
-                            ),
-                          );
-                        },
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.history_outlined,
+                          color: AppPalette.inkSecondary),
+                      title: const Text('同步日志',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                        controller.auditLogs.isEmpty
+                            ? '暂无同步记录'
+                            : '最近 ${controller.auditLogs.length} 条记录',
                       ),
-              ),
-              const SizedBox(height: 16),
-              Center(
-                child: Text(
-                  '${AppBrand.displayName} v${AppBrand.version} · 纯本地开源工具',
-                  style:
-                      const TextStyle(fontSize: 12, color: AppPalette.inkMuted),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _showSyncLogsSheet(context),
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.privacy_tip_outlined,
+                          color: AppPalette.inkSecondary),
+                      title: const Text('关于与隐私说明',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text('${AppBrand.displayName} v${AppBrand.version}'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _showPrivacyDialog(context),
+                    ),
+                  ],
                 ),
               ),
             ],
           ),
         );
       },
+    );
+  }
+
+  void _showSyncLogsSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '同步日志',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 10),
+              if (controller.auditLogs.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Center(
+                    child: Text(
+                      '暂无同步记录',
+                      style: TextStyle(color: AppPalette.inkMuted),
+                    ),
+                  ),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: controller.auditLogs.take(25).length,
+                    separatorBuilder: (_, __) => const Divider(),
+                    itemBuilder: (context, index) {
+                      final log = controller.auditLogs[index];
+                      final t = log.timestamp;
+                      final ts =
+                          '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}:${t.second.toString().padLeft(2, '0')}';
+                      return ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          log.trippedCircuitBreaker
+                              ? Icons.warning_amber_rounded
+                              : Icons.check_circle_outline,
+                          size: 18,
+                          color: log.trippedCircuitBreaker
+                              ? AppPalette.urgencyRed
+                              : AppPalette.calmTeal,
+                        ),
+                        title: Text(
+                          '[${log.platform}] ${log.summary}',
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                        subtitle: Text(
+                          '$ts · HTTP ${log.statusCode} · ${log.endpoint}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showPrivacyDialog(BuildContext context) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('关于与隐私说明'),
+        content: const Text(
+          '1. 数据仅存本机：本应用无任何云端服务器，所有课程、待办、成绩和登录态均保存在你的手机本地，登录凭证经系统加密存储。\n\n'
+          '2. 不保存账号密码：各平台均通过官方网页完成登录，本应用不记录账号密码，也不自动读取系统剪贴板。\n\n'
+          '3. 仅只读同步：所有同步均为低频只读查询，遇限流自动暂停；交作业、课堂签到等操作均跳转对应官方应用或官方网页由你本人完成。\n\n'
+          '4. 离线识图：图片文字识别完全在手机本地离线运行，不上传图片，也无需配置任何 API Key。',
+          style: TextStyle(fontSize: 13.5, height: 1.5),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
     );
   }
 }
