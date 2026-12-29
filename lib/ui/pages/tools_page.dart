@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 
+import '../../adapters/yuketang/yuketang_adapter.dart';
 import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
 import '../../core/brand.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import 'chaoxing_login_page.dart';
 import 'qr_scanner_page.dart';
-import 'webview_launcher_page.dart';
+import 'yuketang_login_page.dart';
+import 'zhihuishu_portal_page.dart';
 
 class ToolsPage extends StatelessWidget {
   const ToolsPage({super.key, required this.controller});
@@ -18,6 +20,9 @@ class ToolsPage extends StatelessWidget {
     return AnimatedBuilder(
       animation: controller,
       builder: (context, _) {
+        final yktHostLabel =
+            YuketangHost.fromDomain(controller.yuketangHost).label;
+
         return Scaffold(
           appBar: AppBar(title: const Text('工具与连接')),
           body: ListView(
@@ -72,7 +77,7 @@ class ToolsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
 
-              // 2. 平台连接区
+              // 2. 平台连接区（学习通 + 雨课堂 + 知到/智慧树）
               const Padding(
                 padding: EdgeInsets.only(left: 2, bottom: 8),
                 child: Text(
@@ -87,6 +92,7 @@ class ToolsPage extends StatelessWidget {
               Card(
                 child: Column(
                   children: [
+                    // 超星学习通
                     ListTile(
                       leading: Icon(
                         controller.hasChaoxingSession
@@ -101,7 +107,7 @@ class ToolsPage extends StatelessWidget {
                       subtitle: Text(
                         controller.hasChaoxingSession
                             ? '已连接（会话加密保存在本机 Android Keystore）'
-                            : '点击打开学习通官方登录页，登录完成后自动提取会话并低频只读同步',
+                            : '打开学习通官方登录页，登录后自动读取本机只读会话',
                       ),
                       trailing: FilledButton.tonal(
                         onPressed: () async {
@@ -142,33 +148,87 @@ class ToolsPage extends StatelessWidget {
                         ),
                       ),
                     const Divider(),
+
+                    // 雨课堂 / 长江雨课堂
+                    ListTile(
+                      leading: Icon(
+                        controller.hasYuketangSession
+                            ? Icons.check_circle
+                            : Icons.cast_for_education_outlined,
+                        color: controller.hasYuketangSession
+                            ? AppPalette.calmTeal
+                            : AppPalette.cobaltBrand,
+                      ),
+                      title: const Text('雨课堂 / 长江雨课堂',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                        controller.hasYuketangSession
+                            ? '已连接（$yktHostLabel · 纯 JSON 只读同步）'
+                            : '支持长江雨课堂、标准版与荷塘雨课堂，官方网页登录后纯 JSON 只读同步',
+                      ),
+                      trailing: FilledButton.tonal(
+                        onPressed: () async {
+                          final res = await Navigator.push<YuketangLoginResult>(
+                            context,
+                            MaterialPageRoute<YuketangLoginResult>(
+                              builder: (_) => YuketangLoginPage(
+                                initialHost: controller.yuketangHost,
+                              ),
+                            ),
+                          );
+                          if (res != null && res.cookie.isNotEmpty) {
+                            await controller.saveYuketangSessionAndSync(
+                              cookie: res.cookie,
+                              host: res.host,
+                            );
+                          }
+                        },
+                        child: Text(
+                            controller.hasYuketangSession ? '重新登录' : '去登录'),
+                      ),
+                    ),
+                    if (controller.hasYuketangSession)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                        child: Row(
+                          children: [
+                            OutlinedButton(
+                              onPressed: controller.isSyncing
+                                  ? null
+                                  : () => controller.syncYuketang(),
+                              child: const Text('立即只读同步'),
+                            ),
+                            const SizedBox(width: 10),
+                            TextButton(
+                              onPressed: controller.disconnectYuketang,
+                              child: const Text(
+                                '退出并清除会话',
+                                style: TextStyle(color: AppPalette.urgencyRed),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    const Divider(),
+
+                    // 知到 / 智慧树（官方网页 + 本页可视内容零逆向提取）
                     ListTile(
                       leading: const Icon(Icons.public,
-                          color: AppPalette.inkSecondary),
+                          color: AppPalette.examViolet),
                       title: const Text(ZhihuishuShortcut.displayName,
                           style: TextStyle(fontWeight: FontWeight.w600)),
-                      subtitle:
-                          const Text(ZhihuishuShortcut.complianceNote),
-                      trailing: const Icon(Icons.open_in_new, size: 18),
-                      onTap: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute<void>(
-                            builder: (_) => const WebViewLauncherPage(
-                              title: '智慧树 / 知到',
-                              url: ZhihuishuShortcut.webHomeUrl,
+                      subtitle: const Text(ZhihuishuShortcut.complianceNote),
+                      trailing: FilledButton.tonal(
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(
+                              builder: (_) =>
+                                  ZhihuishuPortalPage(controller: controller),
                             ),
-                          ),
-                        );
-                      },
-                    ),
-                    const Divider(),
-                    const ListTile(
-                      leading: Icon(Icons.extension_outlined,
-                          color: AppPalette.inkMuted),
-                      title: Text('雨课堂 / 长江雨课堂（v1.1 适配器位）'),
-                      subtitle: Text(
-                        '已预留标准化 LearningPlatformAdapter 插件接口，后续版本直接接入纯 JSON 只读接口。',
+                          );
+                        },
+                        child: const Text('打开'),
                       ),
                     ),
                   ],
@@ -222,7 +282,7 @@ class ToolsPage extends StatelessWidget {
                                   : AppPalette.calmTeal,
                             ),
                             title: Text(
-                              '${log.method} ${log.summary}',
+                              '[${log.platform}] ${log.method} ${log.summary}',
                               style: const TextStyle(fontSize: 13),
                             ),
                             subtitle: Text(

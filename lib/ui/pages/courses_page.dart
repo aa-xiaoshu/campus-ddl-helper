@@ -5,6 +5,7 @@ import '../../core/models/course_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import 'webview_launcher_page.dart';
+import 'zhihuishu_portal_page.dart';
 
 class CoursesPage extends StatelessWidget {
   const CoursesPage({super.key, required this.controller});
@@ -49,7 +50,7 @@ class CoursesPage extends StatelessWidget {
             ],
           ),
           body: RefreshIndicator(
-            onRefresh: controller.syncChaoxing,
+            onRefresh: controller.syncAllConnected,
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
               children: [
@@ -72,7 +73,7 @@ class CoursesPage extends StatelessWidget {
                           ),
                           SizedBox(height: 6),
                           Text(
-                            '在「工具」页通过官方网页登录学习通后，这里会自动展示全部课程、任务点完成度与课程资料。',
+                            '在「工具」页连接学习通、雨课堂或打开知到提取本页后，这里会自动展示全部课程、任务点完成度与资料。',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 13,
@@ -95,8 +96,19 @@ class CoursesPage extends StatelessWidget {
                             controller.setCourseTrackingMode(c, mode),
                         onOpenFiles: () => _showCourseFilesSheet(context, c),
                         onOpenOfficial: () {
-                          final url =
-                              'https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${c.courseId}&clazzid=${c.clazzId}&cpi=${c.cpi}&ismooc2=1&v=2';
+                          if (c.platform == 'zhihuishu') {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    ZhihuishuPortalPage(controller: controller),
+                              ),
+                            );
+                            return;
+                          }
+                          final url = c.platform == 'yuketang'
+                              ? 'https://${c.cpi.isNotEmpty ? c.cpi : 'changjiang.yuketang.cn'}/v2/web/studentLog/${c.clazzId}'
+                              : 'https://mooc1.chaoxing.com/visit/stucoursemiddle?courseid=${c.courseId}&clazzid=${c.clazzId}&cpi=${c.cpi}&ismooc2=1&v=2';
                           Navigator.push(
                             context,
                             MaterialPageRoute<void>(
@@ -178,6 +190,17 @@ class _CourseCard extends StatelessWidget {
   final VoidCallback onOpenFiles;
   final VoidCallback onOpenOfficial;
 
+  String _platformLabel(String platform) {
+    switch (platform) {
+      case 'yuketang':
+        return '雨课堂';
+      case 'zhihuishu':
+        return '知到';
+      default:
+        return '学习通';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ratio = course.progressRatio;
@@ -195,13 +218,36 @@ class _CourseCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        course.name,
-                        style: const TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
-                          color: AppPalette.inkPrimary,
-                        ),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: AppPalette.cobaltSoft,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              _platformLabel(course.platform),
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: AppPalette.cobaltBrand,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            course.name,
+                            style: const TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppPalette.inkPrimary,
+                            ),
+                          ),
+                        ],
                       ),
                       if (course.teacher.isNotEmpty) ...[
                         const SizedBox(height: 3),

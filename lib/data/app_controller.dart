@@ -5,6 +5,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../adapters/chaoxing/chaoxing_adapter.dart';
+import '../adapters/yuketang/yuketang_adapter.dart';
+import '../adapters/zhihuishu/zhihuishu_parser.dart';
 import '../core/models/audit_log_entry.dart';
 import '../core/models/course_file.dart';
 import '../core/models/course_item.dart';
@@ -16,24 +18,40 @@ import '../services/ics_export_service.dart';
 import 'local_database.dart';
 import 'secure_session_store.dart';
 
-/// 全局状态控制器：协调本地 SQLite、Keystore Cookie、三级展示开关、学习通低频只读同步与成绩按需缓存。
+class ZhihuishuImportSummary {
+  const ZhihuishuImportSummary({
+    required this.coursesImported,
+    required this.tasksImported,
+  });
+
+  final int coursesImported;
+  final int tasksImported;
+}
+
+/// 全局状态控制器：协调本地 SQLite、Keystore 会话、三级展示开关、
+/// 学习通 + 雨课堂低频只读同步、知到本页可视内容导入与成绩按需缓存。
 class AppController extends ChangeNotifier {
   AppController({
     LocalDatabase? database,
     SecureSessionStore? sessionStore,
     ChaoxingAdapter? chaoxingAdapter,
+    YuketangAdapter? yuketangAdapter,
   })  : _db = database ?? LocalDatabase(),
         _sessionStore = sessionStore ?? SecureSessionStore(),
-        _chaoxing = chaoxingAdapter ?? ChaoxingAdapter();
+        _chaoxing = chaoxingAdapter ?? ChaoxingAdapter(),
+        _yuketang = yuketangAdapter ?? YuketangAdapter();
 
   final LocalDatabase _db;
   final SecureSessionStore _sessionStore;
   final ChaoxingAdapter _chaoxing;
+  final YuketangAdapter _yuketang;
 
   bool isInitialized = false;
   bool isSyncing = false;
   bool isLoadingGrades = false;
   bool hasChaoxingSession = false;
+  bool hasYuketangSession = false;
+  String yuketangHost = 'changjiang.yuketang.cn';
   String? lastError;
   String? statusBanner;
 
@@ -53,7 +71,7 @@ class AppController extends ChangeNotifier {
   List<CourseItem> get visibleCourses =>
       _courses.where((c) => c.trackingMode != CourseTrackingMode.hidden).toList();
   List<AuditLogEntry> get auditLogs => _auditLogs;
-  bool get isCircuitBreakerOpen => _chaoxing.isCircuitBreakerOpen;
+  bool get hasAnyConnectedPlatform => hasChaoxingSession || hasYuketangSession;
 
   Set<String> get _hiddenCourseIds => _courses
       .where((c) => c.trackingMode == CourseTrackingMode.hidden)
@@ -104,8 +122,13 @@ class AppController extends ChangeNotifier {
   List<GradeItem> get hiddenGrades => _grades.where((g) => g.isHidden).toList();
 
   Future<void> initialize() async {
-    final cookie = await _sessionStore.readChaoxingCookie();
-    hasChaoxingSession = cookie != null && cookie.isNotEmpty;
+    final cxCookie = await _sessionStore.readChaoxingCookie();
+    hasChaoxingSession = cxCookie != null && cxCookie.isNotEmpty;
+
+    final yktCookie = await _sessionStore.readYuketangCookie();
+    hasYuketangSession = yktCookie != null && yktCookie.isNotEmpty;
+    yuketangHost = await _sessionStore.readYuketangHost();
+    _yuketang.host = yuketangHost;
 
     final prefs = await _db.getAllPrefs();
     showAssignments = prefs['show_assignments'] != '0';
@@ -200,7 +223,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  // -------------------- 手动 / 文字解析 / 离线 OCR 建卡 --------------------
+  // -------------------- 手动 / 文字解析 / 离线 OCR / 知到本页导入 --------------------
 
   Future<void> addManualTask({
     required String title,
@@ -251,6 +274,41 @@ class AppController extends ChangeNotifier {
     return drafts.length;
   }
 
+  /// 将用户在知到官方网页主动提取的可视课程与 DDL 合并入库（保留隐藏/追踪设置）
+  Future<ZhihuishuImportSummary> importZhihuishuSnapshot(
+    ZhihuishuPageSnapshot snapshot,
+  ) async {
+    if (snapshot.courses.isNotEmpty) {
+      await _db.upsertCoursesPreservingSettings(snapshot.courses);
+    }
+    final now = DateTime.now();
+    final incomingTasks = snapshot.drafts.map((d) {
+      final stableKey = '${d.title}_${d.deadline?.millisecondsSinceEpoch ?? 0}'.hashCode.abs();
+      return TaskItem(
+        id: 'zhihuishu:item:$stableKey',
+        title: d.title,
+        kind: d.kind,
+        source: TaskSource.zhihuishu,
+        status: TaskStatus.pending,
+        courseName: d.courseName,
+        deadline: d.deadline,
+        note: d.note,
+        externalUrl: 'https://onlineweb.zhihuishu.com/onlinestuh5',
+        updatedAt: now,
+      );
+    }).toList();
+
+    if (incomingTasks.isNotEmpty) {
+      await _db.upsertTasksPreservingFlags(incomingTasks);
+    }
+    await _reloadFromDb();
+    notifyListeners();
+    return ZhihuishuImportSummary(
+      coursesImported: snapshot.courses.length,
+      tasksImported: incomingTasks.length,
+    );
+  }
+
   Future<void> deleteLocalTask(TaskItem task) async {
     if (!task.id.startsWith('local:')) return;
     await _db.deleteTask(task.id);
@@ -258,7 +316,14 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  // -------------------- 学习通会话管理与低频只读同步 --------------------
+  // -------------------- 审计日志 --------------------
+
+  Future<void> _recordAudit(AuditLogEntry entry) async {
+    await _db.insertAuditLog(entry);
+    _auditLogs = await _db.getRecentAuditLogs();
+  }
+
+  // -------------------- 学习通与雨课堂会话管理 + 低频只读同步 --------------------
 
   Future<void> saveChaoxingCookieAndSync(String cookie) async {
     await _sessionStore.saveChaoxingCookie(cookie);
@@ -275,9 +340,39 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _recordAudit(AuditLogEntry entry) async {
-    await _db.insertAuditLog(entry);
-    _auditLogs = await _db.getRecentAuditLogs();
+  Future<void> saveYuketangSessionAndSync({
+    required String cookie,
+    required String host,
+  }) async {
+    yuketangHost = host;
+    _yuketang.host = host;
+    await _sessionStore.saveYuketangSession(cookie: cookie, host: host);
+    hasYuketangSession = true;
+    lastError = null;
+    notifyListeners();
+    await syncYuketang();
+  }
+
+  Future<void> disconnectYuketang() async {
+    await _sessionStore.clearYuketangSession();
+    hasYuketangSession = false;
+    statusBanner = '已清除本地雨课堂登录态';
+    notifyListeners();
+  }
+
+  /// 同步所有已连接平台（学习通 + 雨课堂）
+  Future<void> syncAllConnected() async {
+    if (!hasChaoxingSession && !hasYuketangSession) {
+      lastError = '尚未连接学习通或雨课堂，请先在「工具」页通过官方网页登录。';
+      notifyListeners();
+      return;
+    }
+    if (hasChaoxingSession) {
+      await syncChaoxing();
+    }
+    if (hasYuketangSession) {
+      await syncYuketang();
+    }
   }
 
   Future<void> syncChaoxing() async {
@@ -312,7 +407,7 @@ class AppController extends ChangeNotifier {
       for (var i = 0; i < activeCourses.length; i++) {
         final c = activeCourses[i];
         statusBanner =
-            '同步中（${i + 1}/${activeCourses.length}）：${c.name}';
+            '学习通同步中（${i + 1}/${activeCourses.length}）：${c.name}';
         notifyListeners();
 
         final bundle = await _chaoxing.syncCourse(
@@ -331,7 +426,7 @@ class AppController extends ChangeNotifier {
       }
 
       await _reloadFromDb();
-      statusBanner = '同步完成（${activeCourses.length} 门追踪课程）';
+      statusBanner = '学习通同步完成（${activeCourses.length} 门课程）';
     } on SessionExpiredException catch (e) {
       lastError = e.message;
       hasChaoxingSession = false;
@@ -340,7 +435,76 @@ class AppController extends ChangeNotifier {
       lastError = e.message;
       statusBanner = null;
     } catch (e) {
-      lastError = '同步出错：$e';
+      lastError = '学习通同步出错：$e';
+      statusBanner = null;
+    } finally {
+      isSyncing = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> syncYuketang() async {
+    if (isSyncing) return;
+    final cookie = await _sessionStore.readYuketangCookie();
+    if (cookie == null || cookie.isEmpty) {
+      lastError = '尚未连接雨课堂，请先在「工具」页通过官方网页登录。';
+      notifyListeners();
+      return;
+    }
+
+    _yuketang.host = yuketangHost;
+    isSyncing = true;
+    lastError = null;
+    statusBanner = '正在低频只读同步雨课堂课程…';
+    notifyListeners();
+
+    try {
+      final fetchedCourses = await _yuketang.fetchCourses(
+        cookieHeader: cookie,
+        onAudit: _recordAudit,
+      );
+      await _db.upsertCoursesPreservingSettings(fetchedCourses);
+      _courses = await _db.getAllCourses();
+      notifyListeners();
+
+      final activeCourses = _courses
+          .where((c) =>
+              c.platform == 'yuketang' &&
+              c.trackingMode != CourseTrackingMode.hidden)
+          .toList();
+
+      for (var i = 0; i < activeCourses.length; i++) {
+        final c = activeCourses[i];
+        statusBanner =
+            '雨课堂同步中（${i + 1}/${activeCourses.length}）：${c.name}';
+        notifyListeners();
+
+        final bundle = await _yuketang.syncCourse(
+          course: c,
+          cookieHeader: cookie,
+          fetchTaskPoints: c.trackingMode == CourseTrackingMode.full,
+          fetchFiles: c.trackingMode == CourseTrackingMode.full,
+          onAudit: _recordAudit,
+        );
+        await _db.updateCourse(bundle.course);
+        await _db.upsertTasksPreservingFlags(bundle.tasks);
+        await _db.upsertGradeStubsPreservingCache(bundle.gradeStubs);
+        if (c.trackingMode == CourseTrackingMode.full) {
+          await _db.replaceCourseFiles(c.id, bundle.files);
+        }
+      }
+
+      await _reloadFromDb();
+      statusBanner = '雨课堂同步完成（${activeCourses.length} 门课程）';
+    } on SessionExpiredException catch (e) {
+      lastError = e.message;
+      hasYuketangSession = false;
+      statusBanner = null;
+    } on RiskControlException catch (e) {
+      lastError = e.message;
+      statusBanner = null;
+    } catch (e) {
+      lastError = '雨课堂同步出错：$e';
       statusBanner = null;
     } finally {
       isSyncing = false;
@@ -353,13 +517,14 @@ class AppController extends ChangeNotifier {
     if (isLoadingGrades) return 0;
     final cookie = await _sessionStore.readChaoxingCookie();
     if (cookie == null || cookie.isEmpty) {
-      lastError = '请先连接学习通账号后再拉取批阅分数。';
+      lastError = '请先连接学习通账号后再拉取批阅分数（雨课堂分数在同步课程时已自动带出）。';
       notifyListeners();
       return 0;
     }
 
     final targets = visibleGrades
         .where((g) =>
+            g.taskId.startsWith('chaoxing:') &&
             g.score == null &&
             g.ratingLabel == null &&
             g.detailUrl != null &&
@@ -401,6 +566,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> refreshSingleGrade(GradeItem item) async {
+    if (!item.taskId.startsWith('chaoxing:')) return;
     final cookie = await _sessionStore.readChaoxingCookie();
     if (cookie == null || cookie.isEmpty) return;
     isLoadingGrades = true;

@@ -17,6 +17,8 @@ enum TaskKind {
 
 enum TaskSource {
   chaoxing('chaoxing', '学习通'),
+  yuketang('yuketang', '雨课堂'),
+  zhihuishu('zhihuishu', '知到/智慧树'),
   manual('manual', '手动添加'),
   textParse('text_parse', '文字提取'),
   ocrImport('ocr_import', '识图导入');

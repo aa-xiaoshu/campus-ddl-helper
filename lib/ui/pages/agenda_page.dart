@@ -48,9 +48,10 @@ class AgendaPage extends StatelessWidget {
                   label: Text('已隐藏 $hiddenTotal'),
                 ),
               IconButton(
-                tooltip: '同步学习通',
-                onPressed:
-                    controller.isSyncing ? null : () => controller.syncChaoxing(),
+                tooltip: '同步已连接平台',
+                onPressed: controller.isSyncing
+                    ? null
+                    : () => controller.syncAllConnected(),
                 icon: controller.isSyncing
                     ? const SizedBox(
                         width: 18,
@@ -62,7 +63,7 @@ class AgendaPage extends StatelessWidget {
             ],
           ),
           body: RefreshIndicator(
-            onRefresh: controller.syncChaoxing,
+            onRefresh: controller.syncAllConnected,
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 96),
               children: [
@@ -120,7 +121,9 @@ class AgendaPage extends StatelessWidget {
 
                 const SizedBox(height: 14),
                 if (tasks.isEmpty)
-                  _EmptyAgendaState(hasSession: controller.hasChaoxingSession)
+                  _EmptyAgendaState(
+                    hasSession: controller.hasAnyConnectedPlatform,
+                  )
                 else
                   ...UrgencyBucket.values.expand((bucket) {
                     final bucketItems = grouped[bucket]!;
