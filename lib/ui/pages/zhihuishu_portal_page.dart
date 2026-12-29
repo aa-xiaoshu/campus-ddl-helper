@@ -1,5 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../adapters/zhihuishu/zhihuishu_parser.dart';
 import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
@@ -18,21 +20,45 @@ class ZhihuishuPortalPage extends StatefulWidget {
 }
 
 class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
-  InAppWebViewController? _webCtrl;
+  late final WebViewController _webCtrl;
   double _progress = 0;
   String _currentUrl = ZhihuishuShortcut.webHomeUrl;
   bool _extracting = false;
 
-  Future<void> _extractVisiblePage() async {
-    final ctrl = _webCtrl;
-    if (ctrl == null || _extracting) return;
+  @override
+  void initState() {
+    super.initState();
+    _webCtrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p / 100.0);
+          },
+          onPageFinished: (url) {
+            _currentUrl = url;
+          },
+        ),
+      )
+      ..loadRequest(Uri.parse(ZhihuishuShortcut.webHomeUrl));
+  }
 
+  Future<void> _extractVisiblePage() async {
+    if (_extracting) return;
     setState(() => _extracting = true);
     try {
-      final raw = await ctrl.evaluateJavascript(
-        source: 'document.body ? document.body.innerText : ""',
+      final raw = await _webCtrl.runJavaScriptReturningResult(
+        'document.body ? document.body.innerText : ""',
       );
-      final text = raw?.toString() ?? '';
+      var text = raw.toString();
+      // Android WebView runJavaScriptReturningResult 会对字符串结果做 JSON 引号转义
+      if (text.startsWith('"') && text.endsWith('"')) {
+        try {
+          final decoded = jsonDecode(text);
+          if (decoded is String) text = decoded;
+        } catch (_) {}
+      }
+
       final snapshot = ZhihuishuParser.parseVisibleText(
         visibleText: text,
         pageUrl: _currentUrl,
@@ -114,53 +140,29 @@ class _ZhihuishuPortalPageState extends State<ZhihuishuPortalPage> {
                 children: [
                   ActionChip(
                     label: const Text('我的课程'),
-                    onPressed: () => _webCtrl?.loadUrl(
-                      urlRequest: URLRequest(
-                        url: WebUri(ZhihuishuShortcut.webHomeUrl),
-                      ),
+                    onPressed: () => _webCtrl.loadRequest(
+                      Uri.parse(ZhihuishuShortcut.webHomeUrl),
                     ),
                   ),
                   const SizedBox(width: 8),
                   ActionChip(
                     label: const Text('手机端首页'),
-                    onPressed: () => _webCtrl?.loadUrl(
-                      urlRequest: URLRequest(
-                        url: WebUri(ZhihuishuShortcut.mobileHomeUrl),
-                      ),
+                    onPressed: () => _webCtrl.loadRequest(
+                      Uri.parse(ZhihuishuShortcut.mobileHomeUrl),
                     ),
                   ),
                   const SizedBox(width: 8),
                   ActionChip(
                     label: const Text('账号登录'),
-                    onPressed: () => _webCtrl?.loadUrl(
-                      urlRequest: URLRequest(
-                        url: WebUri(ZhihuishuShortcut.loginUrl),
-                      ),
+                    onPressed: () => _webCtrl.loadRequest(
+                      Uri.parse(ZhihuishuShortcut.loginUrl),
                     ),
                   ),
                 ],
               ),
             ),
           ),
-          Expanded(
-            child: InAppWebView(
-              initialUrlRequest: URLRequest(
-                url: WebUri(ZhihuishuShortcut.webHomeUrl),
-              ),
-              initialSettings: InAppWebViewSettings(
-                javaScriptEnabled: true,
-                domStorageEnabled: true,
-                thirdPartyCookiesEnabled: true,
-              ),
-              onWebViewCreated: (ctrl) => _webCtrl = ctrl,
-              onProgressChanged: (_, p) => setState(() => _progress = p / 100.0),
-              onLoadStop: (_, uri) {
-                if (uri != null) {
-                  _currentUrl = uri.toString();
-                }
-              },
-            ),
-          ),
+          Expanded(child: WebViewWidget(controller: _webCtrl)),
         ],
       ),
     );

@@ -1,8 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../adapters/yuketang/yuketang_adapter.dart';
 import '../../core/theme.dart';
+import '../../services/webview_cookie_bridge.dart';
 
 class YuketangLoginResult {
   const YuketangLoginResult({required this.host, required this.cookie});
@@ -12,7 +13,7 @@ class YuketangLoginResult {
 
 /// 雨课堂 / 长江雨课堂官方网页登录页：
 /// 用户选择本校站点后，在官方网页通过微信扫码或手机号验证码登录，
-/// 登录后自动读取 WebView CookieManager 里的本地只读会话（不接触密码）。
+/// 登录后自动读取系统 WebView CookieManager 里的本地只读会话（不接触密码）。
 class YuketangLoginPage extends StatefulWidget {
   const YuketangLoginPage({
     super.key,
@@ -27,42 +28,50 @@ class YuketangLoginPage extends StatefulWidget {
 
 class _YuketangLoginPageState extends State<YuketangLoginPage> {
   late YuketangHost _selectedHost;
-  InAppWebViewController? _webCtrl;
+  late final WebViewController _webCtrl;
   bool _extracting = false;
   double _progress = 0;
+
+  String get _loginUrl => 'https://${_selectedHost.domain}/web';
 
   @override
   void initState() {
     super.initState();
     _selectedHost = YuketangHost.fromDomain(widget.initialHost);
+    _webCtrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setUserAgent(YuketangAdapter.desktopUa)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p / 100.0);
+          },
+          onPageFinished: (url) async {
+            if (url.contains('/v2/web/index')) {
+              await _tryExtractSession(manualTrigger: false);
+            }
+          },
+        ),
+      )
+      ..loadRequest(Uri.parse(_loginUrl));
   }
-
-  String get _loginUrl => 'https://${_selectedHost.domain}/web';
 
   Future<void> _tryExtractSession({required bool manualTrigger}) async {
     if (_extracting) return;
     _extracting = true;
     try {
-      final manager = CookieManager.instance();
-      final cookies = await manager.getCookies(
-        url: WebUri('https://${_selectedHost.domain}/'),
-      );
-      final merged = <String, String>{};
-      for (final c in cookies) {
-        if (c.name.isNotEmpty &&
-            c.value != null &&
-            c.value.toString().isNotEmpty) {
-          merged[c.name] = c.value.toString();
-        }
-      }
+      final merged = await WebViewCookieBridge.readMergedCookies([
+        'https://${_selectedHost.domain}/',
+      ]);
 
       if (merged.containsKey('sessionid')) {
-        final header =
-            merged.entries.map((e) => '${e.key}=${e.value}').join('; ');
         if (mounted) {
           Navigator.pop(
             context,
-            YuketangLoginResult(host: _selectedHost.domain, cookie: header),
+            YuketangLoginResult(
+              host: _selectedHost.domain,
+              cookie: WebViewCookieBridge.toHeader(merged),
+            ),
           );
         }
       } else if (manualTrigger && mounted) {
@@ -135,9 +144,7 @@ class _YuketangLoginPageState extends State<YuketangLoginPage> {
                         onChanged: (next) {
                           if (next == null) return;
                           setState(() => _selectedHost = next);
-                          _webCtrl?.loadUrl(
-                            urlRequest: URLRequest(url: WebUri(_loginUrl)),
-                          );
+                          _webCtrl.loadRequest(Uri.parse(_loginUrl));
                         },
                       ),
                     ),
@@ -151,25 +158,7 @@ class _YuketangLoginPageState extends State<YuketangLoginPage> {
               ],
             ),
           ),
-          Expanded(
-            child: InAppWebView(
-              initialUrlRequest: URLRequest(url: WebUri(_loginUrl)),
-              initialSettings: InAppWebViewSettings(
-                javaScriptEnabled: true,
-                domStorageEnabled: true,
-                thirdPartyCookiesEnabled: true,
-                userAgent: YuketangAdapter.desktopUa,
-              ),
-              onWebViewCreated: (ctrl) => _webCtrl = ctrl,
-              onProgressChanged: (_, p) => setState(() => _progress = p / 100.0),
-              onLoadStop: (_, uri) async {
-                final urlStr = uri?.toString() ?? '';
-                if (urlStr.contains('/v2/web/index')) {
-                  await _tryExtractSession(manualTrigger: false);
-                }
-              },
-            ),
-          ),
+          Expanded(child: WebViewWidget(controller: _webCtrl)),
         ],
       ),
     );

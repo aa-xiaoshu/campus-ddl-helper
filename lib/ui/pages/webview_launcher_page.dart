@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import '../../core/theme.dart';
 
@@ -20,7 +20,23 @@ class WebViewLauncherPage extends StatefulWidget {
 }
 
 class _WebViewLauncherPageState extends State<WebViewLauncherPage> {
+  late final WebViewController _webCtrl;
   double _progress = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _webCtrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p / 100.0);
+          },
+        ),
+      )
+      ..loadRequest(Uri.parse(widget.url));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,19 +64,7 @@ class _WebViewLauncherPageState extends State<WebViewLauncherPage> {
               minHeight: 2,
               color: AppPalette.cobaltBrand,
             ),
-          Expanded(
-            child: InAppWebView(
-              initialUrlRequest: URLRequest(url: WebUri(widget.url)),
-              initialSettings: InAppWebViewSettings(
-                javaScriptEnabled: true,
-                domStorageEnabled: true,
-                thirdPartyCookiesEnabled: true,
-              ),
-              onProgressChanged: (_, p) {
-                setState(() => _progress = p / 100.0);
-              },
-            ),
-          ),
+          Expanded(child: WebViewWidget(controller: _webCtrl)),
         ],
       ),
     );
