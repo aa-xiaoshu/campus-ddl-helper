@@ -14,6 +14,7 @@ class SecureSessionStore {
   static const _chaoxingCookieKey = 'session_chaoxing_cookie_v1';
   static const _yuketangCookieKey = 'session_yuketang_cookie_v1';
   static const _yuketangHostKey = 'session_yuketang_host_v1';
+  static const _cloudAiApiKey = 'ai_cloud_api_key_v1';
 
   Future<String?> _safeRead(String key) async {
     try {
@@ -65,4 +66,11 @@ class SecureSessionStore {
   }
 
   Future<void> clearYuketangSession() => _safeDelete(_yuketangCookieKey);
+
+  Future<String?> readCloudAiKey() => _safeRead(_cloudAiApiKey);
+
+  Future<void> saveCloudAiKey(String apiKey) =>
+      _safeWrite(_cloudAiApiKey, apiKey);
+
+  Future<void> clearCloudAiKey() => _safeDelete(_cloudAiApiKey);
 }

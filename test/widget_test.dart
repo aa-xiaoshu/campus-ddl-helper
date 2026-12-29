@@ -8,6 +8,7 @@ import 'package:campus_ddl/data/app_controller.dart';
 import 'package:campus_ddl/data/local_database.dart';
 import 'package:campus_ddl/data/secure_session_store.dart';
 import 'package:campus_ddl/ui/pages/agenda_page.dart';
+import 'package:campus_ddl/ui/pages/ai_settings_page.dart';
 import 'package:campus_ddl/ui/pages/courses_page.dart';
 import 'package:campus_ddl/ui/pages/grades_page.dart';
 import 'package:campus_ddl/ui/widgets/add_task_sheet.dart';
@@ -88,6 +89,9 @@ class _InMemorySessionStore extends SecureSessionStore {
 
   @override
   Future<String> readYuketangHost() async => 'changjiang.yuketang.cn';
+
+  @override
+  Future<String?> readCloudAiKey() async => null;
 }
 
 Future<AppController> _buildTestController({
@@ -386,11 +390,12 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // 切到「离线识图」页签
-    await tester.tap(find.text('离线识图'));
+    // 切到「识图建卡」页签
+    await tester.tap(find.text('识图建卡'));
     await tester.pumpAndSettle();
 
     expect(find.text('重新解析文本'), findsOneWidget);
+    expect(find.text('免费 AI 看图'), findsOneWidget);
     await tester.enterText(
       find.byType(TextField),
       '《概率论与数理统计》期末考试 2027-01-09 09:00-11:00 江安一教B座201 座位22号',
@@ -401,6 +406,27 @@ void main() {
     expect(find.text('2027-01-09 09:00'), findsOneWidget);
     expect(find.text('江安一教B座201'), findsOneWidget);
     expect(find.text('座 22号'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AiSettingsPage renders free API guide cleanly on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: AiSettingsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('AI 整理与识图引擎'), findsOneWidget);
+    expect(find.text('3 步免费获取 Key 教程'), findsOneWidget);
+    expect(find.text('打开智谱官网免费领 Key'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

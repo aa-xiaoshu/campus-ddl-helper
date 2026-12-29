@@ -6,6 +6,7 @@ import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/chinese_notice_parser.dart';
 import '../../services/offline_ocr_service.dart';
+import '../pages/ai_settings_page.dart';
 import 'app_toast.dart';
 
 class AddTaskSheet extends StatefulWidget {
@@ -32,13 +33,19 @@ class _AddTaskSheetState extends State<AddTaskSheet>
 
   // Tab 2: 粘贴文字解析（不自动读取剪贴板）
   final _pasteCtrl = TextEditingController();
+  bool _isRunningTextAi = false;
+  String? _textStatus;
+  String? _textError;
   List<_EditableDraft> _textDrafts = [];
 
-  // Tab 3: 纯离线 OCR 识图建卡（0 API Key）
+  // Tab 3: 识图建卡（离线 OCR + 可选免费视觉 API）
   final _ocrService = OfflineOcrService();
   final _imagePicker = ImagePicker();
   final _ocrRawTextCtrl = TextEditingController();
+  String? _pickedImagePath;
   bool _isRunningOcr = false;
+  String _ocrBusyLabel = '正在本地离线识图并还原表格行…';
+  String? _ocrStatus;
   String? _ocrError;
   List<_EditableDraft> _ocrDrafts = [];
 
@@ -107,21 +114,79 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     if (mounted) Navigator.pop(context);
   }
 
+  Future<void> _openAiSettings() async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => AiSettingsPage(controller: widget.controller),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
   void _runLocalTextParse() {
     final raw = _pasteCtrl.text.trim();
     if (raw.isEmpty) return;
     final drafts = ChineseNoticeParser.parseMultiLineText(raw);
     setState(() {
+      _textError = null;
+      _textStatus = '本地规则解析完成，共 ${drafts.length} 条';
       _textDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
     });
   }
 
+  Future<void> _runCloudTextParse() async {
+    final raw = _pasteCtrl.text.trim();
+    if (raw.isEmpty) {
+      showAppToast(context, '请先在上方粘贴通知文字');
+      return;
+    }
+    if (!widget.controller.hasCloudAiKey) {
+      showAppToast(context, '尚未配置官方 API Key，先带你去免费领取');
+      await _openAiSettings();
+      return;
+    }
+    final sw = Stopwatch()..start();
+    setState(() {
+      _isRunningTextAi = true;
+      _textError = null;
+      _textStatus = '正在调用云端 AI 提炼重点…';
+    });
+    try {
+      final drafts = await widget.controller.extractWithCloudAiText(raw);
+      if (!mounted) return;
+      final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
+      setState(() {
+        _textDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+        _textStatus = '云端 AI 提取完成（${sec}s），共 ${drafts.length} 条';
+        if (drafts.isEmpty) {
+          _textError = 'AI 未从文本中识别出明确的作业或考试，可补充时间后再试。';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _textStatus = null;
+        _textError = e.toString();
+      });
+    } finally {
+      if (mounted) setState(() => _isRunningTextAi = false);
+    }
+  }
+
   Future<void> _runOfflineOcr(ImageSource source) async {
     try {
-      final file = await _imagePicker.pickImage(source: source);
+      final file = await _imagePicker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        imageQuality: 85,
+      );
       if (file == null) return;
+      _pickedImagePath = file.path;
       setState(() {
         _isRunningOcr = true;
+        _ocrBusyLabel = '正在本地离线识图并还原表格行…';
+        _ocrStatus = null;
         _ocrError = null;
       });
       final res = await _ocrService.recognizeImageFile(file.path);
@@ -130,10 +195,11 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       _ocrRawTextCtrl.text = joinedRaw;
       setState(() {
         _ocrDrafts = res.drafts.map((d) => _EditableDraft(draft: d)).toList();
+        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「AI 看图直识」）';
         if (joinedRaw.isEmpty) {
-          _ocrError = '未在图片中识别到有效文字，可换一张更清晰的截图重试。';
+          _ocrError = '离线 OCR 未识别到文字，可点下方「AI 看图直识」直接解析原图。';
         } else if (_ocrDrafts.isEmpty) {
-          _ocrError = '已识别出原文，可在下方微调错字或日期后点「重新解析文本」。';
+          _ocrError = '已识别出原文，可点下方「AI 看图直识」或微调原文后重解析。';
         }
       });
     } catch (e) {
@@ -148,11 +214,58 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     }
   }
 
+  Future<void> _runCloudVisionParse() async {
+    if (!widget.controller.hasCloudAiKey) {
+      showAppToast(context, '尚未配置官方 API Key，先带你去免费领取');
+      await _openAiSettings();
+      return;
+    }
+    if (_pickedImagePath == null && _ocrRawTextCtrl.text.trim().isEmpty) {
+      showAppToast(context, '请先从相册选截图或拍照');
+      return;
+    }
+    final sw = Stopwatch()..start();
+    final supportsVision = widget.controller.cloudAiConfig.supportsDirectImage;
+    setState(() {
+      _isRunningOcr = true;
+      _ocrBusyLabel = supportsVision
+          ? '正在将截图直传官方视觉模型精准解析…'
+          : '正在调用云端模型整理识图原文…';
+      _ocrStatus = null;
+      _ocrError = null;
+    });
+    try {
+      final drafts = _pickedImagePath != null
+          ? await widget.controller.extractWithCloudAiImage(
+              imagePath: _pickedImagePath!,
+              fallbackOcrText: _ocrRawTextCtrl.text,
+            )
+          : await widget.controller.extractWithCloudAiText(_ocrRawTextCtrl.text);
+      if (!mounted) return;
+      final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
+      setState(() {
+        _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+        _ocrStatus = 'AI 视觉整理完成（${sec}s），共 ${drafts.length} 条';
+        if (drafts.isEmpty) {
+          _ocrError = 'AI 未从图片中识别到有效作业或考试条目。';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _ocrError = e.toString();
+      });
+    } finally {
+      if (mounted) setState(() => _isRunningOcr = false);
+    }
+  }
+
   void _reparseOcrRawText() {
     final raw = _ocrRawTextCtrl.text.trim();
     if (raw.isEmpty) {
       setState(() {
         _ocrDrafts = [];
+        _ocrStatus = null;
         _ocrError = '识别原文为空，请先选图或在输入框内补充文字。';
       });
       return;
@@ -160,8 +273,9 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     final drafts = ChineseNoticeParser.parseMultiLineText(raw);
     setState(() {
       _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+      _ocrStatus = drafts.isEmpty ? null : '本地规则重解析完成，共 ${drafts.length} 条';
       _ocrError = drafts.isEmpty
-          ? '未能从当前文本解析出待办，请检查日期或换行格式后再试。'
+          ? '未能从当前文本解析出待办，可尝试点击上方 AI 整理或调整换行格式。'
           : null;
     });
   }
@@ -206,7 +320,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
               tabs: const [
                 Tab(text: '手动新建'),
                 Tab(text: '粘贴文字'),
-                Tab(text: '离线识图'),
+                Tab(text: '识图建卡'),
               ],
             ),
             Expanded(
@@ -346,11 +460,61 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           ),
         ),
         const SizedBox(height: 10),
-        FilledButton.tonalIcon(
-          onPressed: _runLocalTextParse,
-          icon: const Icon(Icons.auto_fix_high, size: 18),
-          label: const Text('本地解析生成待办卡片'),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _isRunningTextAi ? null : _runLocalTextParse,
+              icon: const Icon(Icons.auto_fix_high, size: 17),
+              label: const Text('本地规则解析'),
+            ),
+            FilledButton.icon(
+              onPressed: _isRunningTextAi ? null : _runCloudTextParse,
+              icon: const Icon(Icons.auto_awesome, size: 17),
+              label: Text(
+                widget.controller.hasCloudAiKey ? 'AI 精简整理' : '免费 AI 整理',
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _isRunningTextAi ? null : _openAiSettings,
+              icon: const Icon(Icons.tune_rounded, size: 16),
+              label: const Text('API 设置'),
+            ),
+          ],
         ),
+        if (_isRunningTextAi) ...[
+          const SizedBox(height: 14),
+          const LinearProgressIndicator(),
+        ],
+        if (_textStatus != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _textStatus!,
+            style: const TextStyle(
+              fontSize: 12.5,
+              color: AppPalette.cobaltBrand,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+        if (_textError != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppPalette.urgencyRedSoft,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              _textError!,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: AppPalette.urgencyRed,
+              ),
+            ),
+          ),
+        ],
         if (_textDrafts.isNotEmpty) ...[
           const SizedBox(height: 14),
           ..._textDrafts.map(
@@ -378,8 +542,8 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '选择考试表、课表或群聊截图，离线识别文字并生成待办卡片。',
-          style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
+          '选择考试表、课表或群聊截图：先快速离线识图，复杂排版还可点下方用免费视觉 AI 直接看原图整理成卡片。',
+          style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary, height: 1.4),
         ),
         const SizedBox(height: 12),
         Row(
@@ -414,16 +578,49 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           ],
         ),
         if (_isRunningOcr) ...[
-          const SizedBox(height: 24),
+          const SizedBox(height: 20),
           const Center(child: CircularProgressIndicator()),
           const SizedBox(height: 8),
-          const Center(
+          Center(
             child: Text(
-              '正在本地离线识图并还原表格行…',
-              style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary),
+              _ocrBusyLabel,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: AppPalette.inkSecondary,
+              ),
             ),
           ),
         ],
+        if (_ocrStatus != null) ...[
+          const SizedBox(height: 10),
+          Text(
+            _ocrStatus!,
+            style: const TextStyle(
+              fontSize: 12.5,
+              color: AppPalette.cobaltBrand,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            FilledButton.icon(
+              onPressed: _isRunningOcr ? null : _runCloudVisionParse,
+              icon: const Icon(Icons.auto_awesome, size: 17),
+              label: Text(
+                widget.controller.hasCloudAiKey ? 'AI 看图直识' : '免费 AI 看图',
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _isRunningOcr ? null : _openAiSettings,
+              icon: const Icon(Icons.tune_rounded, size: 16),
+              label: const Text('API 设置'),
+            ),
+          ],
+        ),
         const SizedBox(height: 14),
         Container(
           padding: const EdgeInsets.all(12),
@@ -642,6 +839,17 @@ class _DraftPreviewCard extends StatelessWidget {
                         ),
                     ],
                   ),
+                  if (item.note != null && item.note!.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      item.note!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppPalette.inkSecondary,
+                        height: 1.35,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),

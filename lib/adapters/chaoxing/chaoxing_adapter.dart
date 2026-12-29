@@ -36,6 +36,49 @@ class _HttpGetResult {
   final String body;
 }
 
+class _CachedCourseTokens {
+  const _CachedCourseTokens({
+    required this.tokens,
+    required this.effectiveCpi,
+    required this.refererUrl,
+    required this.cachedAt,
+  });
+
+  final ChaoxingCourseTokens tokens;
+  final String effectiveCpi;
+  final String refererUrl;
+  final DateTime cachedAt;
+
+  bool isFreshAt(DateTime now) => now.difference(cachedAt).inHours < 6;
+
+  Map<String, Object?> toJson() => {
+        'enc': tokens.enc,
+        'openc': tokens.openc,
+        'workEnc': tokens.workEnc,
+        'examEnc': tokens.examEnc,
+        'effectiveCpi': effectiveCpi,
+        'refererUrl': refererUrl,
+        'cachedAtMs': cachedAt.millisecondsSinceEpoch,
+      };
+
+  static _CachedCourseTokens? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final cachedAtMs = raw['cachedAtMs'];
+    if (cachedAtMs is! int) return null;
+    return _CachedCourseTokens(
+      tokens: ChaoxingCourseTokens(
+        enc: raw['enc']?.toString() ?? '',
+        openc: raw['openc']?.toString() ?? '',
+        workEnc: raw['workEnc']?.toString() ?? '',
+        examEnc: raw['examEnc']?.toString() ?? '',
+      ),
+      effectiveCpi: raw['effectiveCpi']?.toString() ?? '',
+      refererUrl: raw['refererUrl']?.toString() ?? 'https://i.chaoxing.com/',
+      cachedAt: DateTime.fromMillisecondsSinceEpoch(cachedAtMs),
+    );
+  }
+}
+
 /// 超星学习通本地只读适配器。
 /// - 全程仅发送低频 GET 只读请求，严禁任何写操作（交作业、签到、刷课）；
 /// - 正确维护 .chaoxing.com CookieJar 与 302 跳转（避免 mooc1 -> mooc2-ans 丢 Cookie）；
@@ -54,13 +97,48 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
   final Duration _requestInterval;
   DateTime? _circuitBreakerUntil;
   HttpClient? _sharedClient;
+  final Map<String, _CachedCourseTokens> _tokenCache = {};
+
+  void clearTokenCache() => _tokenCache.clear();
+
+  /// 导出未过期的课程入口令牌（仅含静态页面路由参数，不含任何密码或 Cookie），用于跨重启跳过重定向
+  String exportTokenCacheJson({DateTime? now}) {
+    final ts = now ?? DateTime.now();
+    final map = <String, Object?>{};
+    _tokenCache.forEach((courseId, entry) {
+      if (entry.isFreshAt(ts)) {
+        map[courseId] = entry.toJson();
+      }
+    });
+    return jsonEncode(map);
+  }
+
+  /// 启动时恢复持久化的课程入口令牌，冷启动后首次下拉刷新也能直接命中秒级快路径
+  void importTokenCacheJson(String? raw, {DateTime? now}) {
+    if (raw == null || raw.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final ts = now ?? DateTime.now();
+      decoded.forEach((key, value) {
+        final parsed = _CachedCourseTokens.fromJson(value);
+        if (parsed != null && parsed.isFreshAt(ts)) {
+          _tokenCache[key.toString()] = parsed;
+        }
+      });
+    } catch (_) {
+      // 损坏的缓存静默忽略，下次同步自动重建
+    }
+  }
+
+  int get cachedTokenCount => _tokenCache.length;
 
   /// 复用 Keep-Alive 长连接，避免每次请求重新做 TCP/TLS 握手，显著提速并降低断连率
   HttpClient _getClient() {
     _sharedClient ??= HttpClient()
       ..connectionTimeout = const Duration(seconds: 10)
-      ..idleTimeout = const Duration(seconds: 20)
-      ..maxConnectionsPerHost = 4
+      ..idleTimeout = const Duration(seconds: 25)
+      ..maxConnectionsPerHost = 6
       ..autoUncompress = true;
     return _sharedClient!;
   }
@@ -315,18 +393,12 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
     return courses;
   }
 
-  @override
-  Future<CourseSyncBundle> syncCourse({
+  Future<_CachedCourseTokens> _fetchFreshCourseTokens({
     required CourseItem course,
-    required String cookieHeader,
-    required bool fetchTaskPoints,
-    required bool fetchFiles,
+    required Map<String, String> cookies,
+    required DateTime now,
     void Function(AuditLogEntry entry)? onAudit,
   }) async {
-    final cookies = _parseCookieMap(cookieHeader);
-    final now = DateTime.now();
-
-    // 1. 一次访问课程壳页，同时拿到 enc / openc / workEnc / examEnc（并在缺失时自动补全 cpi）
     final midRes = await _safeGet(
       uri: Uri.https('mooc1.chaoxing.com', '/visit/stucoursemiddle', {
         'courseid': course.courseId,
@@ -340,32 +412,130 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       onAudit: onAudit,
       summary: '读取课程入口令牌（${course.name}）',
     );
-    final tokens = ChaoxingParser.parseCourseTokens(midRes.body);
-    final effectiveCpi = course.cpi.isNotEmpty
+    final parsedTokens = ChaoxingParser.parseCourseTokens(midRes.body);
+    final resolvedCpi = course.cpi.isNotEmpty
         ? course.cpi
         : (midRes.finalUri.queryParameters['cpi'] ??
             ChaoxingParser.extractCpiFromHtml(midRes.body));
+    final fresh = _CachedCourseTokens(
+      tokens: parsedTokens,
+      effectiveCpi: resolvedCpi,
+      refererUrl: midRes.finalUri.toString(),
+      cachedAt: now,
+    );
+    _tokenCache[course.id] = fresh;
+    return fresh;
+  }
 
+  /// 判断缓存的 workEnc/examEnc 是否疑似提前失效（若失效则自动回源刷新令牌并重试一次）
+  bool _looksLikeInvalidTokenResponse(_HttpGetResult res) {
+    if (res.statusCode != 200) return true;
+    final body = res.body;
+    if (body.contains('参数错误') ||
+        body.contains('校验失败') ||
+        body.contains('非法请求') ||
+        body.contains('验签失败')) {
+      return true;
+    }
+    return body.trim().length < 200 &&
+        !body.contains('bottomList') &&
+        !body.contains('暂无');
+  }
+
+  @override
+  Future<CourseSyncBundle> syncCourse({
+    required CourseItem course,
+    required String cookieHeader,
+    required bool fetchTaskPoints,
+    required bool fetchFiles,
+    bool fetchExams = true,
+    void Function(AuditLogEntry entry)? onAudit,
+  }) async {
+    final cookies = _parseCookieMap(cookieHeader);
+    final now = DateTime.now();
+
+    // 1. 优先复用持久化 + 内存的 6 小时课程入口令牌（跳过耗时的 stucoursemiddle 跳转）
+    var cached = _tokenCache[course.id];
+    var usedCachedToken = cached != null && cached.isFreshAt(now);
+    if (!usedCachedToken) {
+      cached = await _fetchFreshCourseTokens(
+        course: course,
+        cookies: cookies,
+        now: now,
+        onAudit: onAudit,
+      );
+    }
+
+    var activeCache = cached;
     final tasks = <TaskItem>[];
     final gradeStubs = <GradeItem>[];
 
-    // 2. 作业列表（单页直接含倒计时 DDL）
-    if (tokens.workEnc.isNotEmpty) {
-      await Future<void>.delayed(_requestInterval);
-      final workRes = await _safeGet(
+    Future<_HttpGetResult?> fetchWork(_CachedCourseTokens entry) {
+      if (entry.tokens.workEnc.isEmpty) return Future.value(null);
+      return _safeGet(
         uri: Uri.https('mooc1.chaoxing.com', '/mooc2/work/list', {
           'courseId': course.courseId,
           'classId': course.clazzId,
-          'cpi': effectiveCpi,
+          'cpi': entry.effectiveCpi,
           'ut': 's',
-          'enc': tokens.workEnc,
+          'enc': entry.tokens.workEnc,
         }),
         cookies: cookies,
         userAgent: desktopUa,
-        referer: midRes.finalUri.toString(),
+        referer: entry.refererUrl,
         onAudit: onAudit,
         summary: '拉取作业与 DDL（${course.name}）',
       );
+    }
+
+    Future<_HttpGetResult?> fetchExam(_CachedCourseTokens entry) {
+      if (!fetchExams || entry.tokens.examEnc.isEmpty) {
+        return Future.value(null);
+      }
+      return _safeGet(
+        uri: Uri.https('mooc1.chaoxing.com', '/mooc2/exam/list', {
+          'courseId': course.courseId,
+          'classId': course.clazzId,
+          'cpi': entry.effectiveCpi,
+          'ut': 's',
+          'enc': entry.tokens.examEnc,
+        }),
+        cookies: cookies,
+        userAgent: desktopUa,
+        referer: entry.refererUrl,
+        onAudit: onAudit,
+        summary: '拉取课程考试（${course.name}）',
+      );
+    }
+
+    // 2 & 3. 作业列表始终实时拉取（确保刚交的作业立刻识别）；考试列表按需与作业并行拉取
+    var pair = await Future.wait<_HttpGetResult?>([
+      fetchWork(activeCache),
+      fetchExam(activeCache),
+    ]);
+    var workRes = pair[0];
+    var examRes = pair[1];
+
+    // 自愈兜底：若缓存令牌被学习通提前失效，自动回源刷新一次 stucoursemiddle 并重试
+    if (usedCachedToken &&
+        ((workRes != null && _looksLikeInvalidTokenResponse(workRes)) ||
+            (examRes != null && _looksLikeInvalidTokenResponse(examRes)))) {
+      _tokenCache.remove(course.id);
+      activeCache = await _fetchFreshCourseTokens(
+        course: course,
+        cookies: cookies,
+        now: now,
+        onAudit: onAudit,
+      );
+      pair = await Future.wait<_HttpGetResult?>([
+        fetchWork(activeCache),
+        fetchExam(activeCache),
+      ]);
+      workRes = pair[0];
+      examRes = pair[1];
+    }
+
+    if (workRes != null) {
       final parsed = ChaoxingParser.parseWorkOrExamList(
         html: workRes.body,
         course: course,
@@ -376,23 +546,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       gradeStubs.addAll(parsed.gradeStubs);
     }
 
-    // 3. 在线考试列表
-    if (tokens.examEnc.isNotEmpty) {
-      await Future<void>.delayed(_requestInterval);
-      final examRes = await _safeGet(
-        uri: Uri.https('mooc1.chaoxing.com', '/mooc2/exam/list', {
-          'courseId': course.courseId,
-          'classId': course.clazzId,
-          'cpi': effectiveCpi,
-          'ut': 's',
-          'enc': tokens.examEnc,
-        }),
-        cookies: cookies,
-        userAgent: desktopUa,
-        referer: midRes.finalUri.toString(),
-        onAudit: onAudit,
-        summary: '拉取课程考试（${course.name}）',
-      );
+    if (examRes != null) {
       final parsedExams = ChaoxingParser.parseWorkOrExamList(
         html: examRes.body,
         course: course,
@@ -402,7 +556,11 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       tasks.addAll(parsedExams.tasks);
     }
 
-    // 4. 任务点完成进度（仅「完整追踪」课程拉取）
+    final tokens = activeCache.tokens;
+    final effectiveCpi = activeCache.effectiveCpi;
+    final refererUrl = activeCache.refererUrl;
+
+    // 4. 任务点完成进度（仅「完整追踪」且缓存过期时拉取）
     var updatedCourse = course.copyWith(lastSyncedAt: now);
     if (fetchTaskPoints && tokens.enc.isNotEmpty && tokens.openc.isNotEmpty) {
       await Future<void>.delayed(_requestInterval);
@@ -423,7 +581,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
         ),
         cookies: cookies,
         userAgent: desktopUa,
-        referer: midRes.finalUri.toString(),
+        referer: refererUrl,
         onAudit: onAudit,
         summary: '拉取任务点进度（${course.name}）',
       );
@@ -436,7 +594,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
       }
     }
 
-    // 5. 课程资料根目录文件
+    // 5. 课程资料根目录文件（仅缓存过期时拉取）
     var files = <CourseFileItem>[];
     if (fetchFiles) {
       await Future<void>.delayed(_requestInterval);
@@ -453,7 +611,7 @@ class ChaoxingAdapter implements LearningPlatformAdapter {
         ),
         cookies: cookies,
         userAgent: desktopUa,
-        referer: midRes.finalUri.toString(),
+        referer: refererUrl,
         onAudit: onAudit,
         summary: '拉取课程资料目录（${course.name}）',
       );

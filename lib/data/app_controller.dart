@@ -14,6 +14,7 @@ import '../core/models/course_item.dart';
 import '../core/models/grade_item.dart';
 import '../core/models/task_item.dart';
 import '../services/chinese_notice_parser.dart';
+import '../services/cloud_ai_service.dart';
 import '../services/home_widget_service.dart';
 import '../services/ics_export_service.dart';
 import 'local_database.dart';
@@ -37,15 +38,18 @@ class AppController extends ChangeNotifier {
     SecureSessionStore? sessionStore,
     ChaoxingAdapter? chaoxingAdapter,
     YuketangAdapter? yuketangAdapter,
+    CloudAiService? cloudAiService,
   })  : _db = database ?? LocalDatabase(),
         _sessionStore = sessionStore ?? SecureSessionStore(),
         _chaoxing = chaoxingAdapter ?? ChaoxingAdapter(),
-        _yuketang = yuketangAdapter ?? YuketangAdapter();
+        _yuketang = yuketangAdapter ?? YuketangAdapter(),
+        _cloudAi = cloudAiService ?? CloudAiService();
 
   final LocalDatabase _db;
   final SecureSessionStore _sessionStore;
   final ChaoxingAdapter _chaoxing;
   final YuketangAdapter _yuketang;
+  final CloudAiService _cloudAi;
 
   bool isInitialized = false;
   bool isSyncing = false;
@@ -55,6 +59,17 @@ class AppController extends ChangeNotifier {
   String yuketangHost = 'changjiang.yuketang.cn';
   String? lastError;
   String? statusBanner;
+
+  // 可选 AI 整理引擎状态（官方免费 / 自配 API Key）
+  CloudAiConfig cloudAiConfig = const CloudAiConfig();
+  bool hasCloudAiKey = false;
+
+  String get aiEngineSummary {
+    if (hasCloudAiKey) {
+      return '已启用：${cloudAiConfig.preset.name}';
+    }
+    return '可选启用：免费官方视觉模型（智谱 GLM-4V-Flash 等）';
+  }
 
   List<CourseItem> _courses = const [];
   List<TaskItem> _tasks = const [];
@@ -138,6 +153,15 @@ class AppController extends ChangeNotifier {
       showManualTodos = prefs['show_manual'] != '0';
       showCompletedInAgenda = prefs['show_completed'] == '1';
       showTaskPointBars = prefs['show_task_points'] != '0';
+      _chaoxing.importTokenCacheJson(prefs['chaoxing_token_cache_v1']);
+
+      cloudAiConfig = CloudAiConfig(
+        presetId: prefs['ai_preset_id'] ?? 'zhipu_free',
+        customBaseUrl: prefs['ai_custom_base_url'] ?? '',
+        customModel: prefs['ai_custom_model'] ?? '',
+      );
+      final savedKey = await _sessionStore.readCloudAiKey();
+      hasCloudAiKey = savedKey != null && savedKey.isNotEmpty;
 
       await _reloadFromDb();
     } catch (e) {
@@ -335,14 +359,18 @@ class AppController extends ChangeNotifier {
   // -------------------- 学习通与雨课堂会话管理 + 低频只读同步 --------------------
 
   Future<void> saveChaoxingCookieAndSync(String cookie) async {
+    _chaoxing.clearTokenCache();
+    await _db.setPref('chaoxing_token_cache_v1', '');
     await _sessionStore.saveChaoxingCookie(cookie);
     hasChaoxingSession = true;
     lastError = null;
     notifyListeners();
-    await syncChaoxing();
+    await syncChaoxing(forceFull: true);
   }
 
   Future<void> disconnectChaoxing() async {
+    _chaoxing.clearTokenCache();
+    await _db.setPref('chaoxing_token_cache_v1', '');
     await _sessionStore.clearChaoxingCookie();
     hasChaoxingSession = false;
     statusBanner = '已清除本地学习通登录态';
@@ -384,6 +412,33 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// 增量字段比对：忽略相对倒计时秒级抖动，仅在状态/标题/链接/真实截止时间变化时写入数据库
+  static bool hasTaskMeaningfulChange(TaskItem prev, TaskItem next) {
+    if (prev.status != next.status) return true;
+    if (prev.title != next.title) return true;
+    if (prev.courseName != next.courseName) return true;
+    if (prev.externalUrl != next.externalUrl) return true;
+    if (prev.note != next.note) return true;
+    if (prev.deadlineLabel != next.deadlineLabel) return true;
+    if ((prev.deadline == null) != (next.deadline == null)) return true;
+    if (prev.deadline != null && next.deadline != null) {
+      if (prev.deadline!.difference(next.deadline!).inMinutes.abs() >= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool _hasGradeStubChange(GradeItem prev, GradeItem next) {
+    if (next.detailUrl != null && prev.detailUrl != next.detailUrl) return true;
+    if (prev.score == null &&
+        prev.ratingLabel == null &&
+        prev.statusLabel != next.statusLabel) {
+      return true;
+    }
+    return false;
+  }
+
   Future<void> syncChaoxing({bool forceFull = false}) async {
     if (isSyncing) return;
     final cookie = await _sessionStore.readChaoxingCookie();
@@ -393,12 +448,17 @@ class AppController extends ChangeNotifier {
       return;
     }
 
+    final sw = Stopwatch()..start();
     isSyncing = true;
     lastError = null;
-    statusBanner = '正在同步学习通…';
+    statusBanner = '正在增量同步学习通…';
     notifyListeners();
 
     var failedCourses = 0;
+    var addedTasksCount = 0;
+    var newlySubmittedCount = 0;
+    var otherUpdatedCount = 0;
+
     try {
       final existingChaoxing =
           _courses.where((c) => c.platform == 'chaoxing').toList();
@@ -420,58 +480,171 @@ class AppController extends ChangeNotifier {
         notifyListeners();
       }
 
+      // 优先同步「当前有未交作业/考试」的课程，让刚提交的作业在第一批（<1秒）就立刻翻状态
+      final pendingCourseIds = <String>{};
+      final pendingExamCourseIds = <String>{};
+      for (final t in _tasks) {
+        if (t.courseId != null && !t.status.isDone && t.status != TaskStatus.expired) {
+          pendingCourseIds.add(t.courseId!);
+          if (t.kind == TaskKind.exam) {
+            pendingExamCourseIds.add(t.courseId!);
+          }
+        }
+      }
+
       final activeCourses = _courses
           .where((c) =>
               c.platform == 'chaoxing' &&
               c.trackingMode != CourseTrackingMode.hidden)
-          .toList();
+          .toList()
+        ..sort((a, b) {
+          final aHasPending = pendingCourseIds.contains(a.id) ? 0 : 1;
+          final bHasPending = pendingCourseIds.contains(b.id) ? 0 : 1;
+          if (aHasPending != bHasPending) return aHasPending.compareTo(bHasPending);
+          return a.name.compareTo(b.name);
+        });
+
+      final prevTasksMap = <String, TaskItem>{
+        for (final t in _tasks) t.id: t,
+      };
+      final prevGradesMap = <String, GradeItem>{
+        for (final g in _grades) g.taskId: g,
+      };
 
       final now = DateTime.now();
-      for (var i = 0; i < activeCourses.length; i++) {
-        final c = activeCourses[i];
-        statusBanner =
-            '同步中（${i + 1}/${activeCourses.length}）：${c.name}';
+      if (forceFull) {
+        _chaoxing.clearTokenCache();
+      }
+
+      // 3 路受控并发 + 持久化令牌缓存 + 字段级增量比对 + 分批即时刷新 UI
+      var doneCount = 0;
+      const chunkSize = 3;
+      for (var start = 0; start < activeCourses.length; start += chunkSize) {
+        final end = (start + chunkSize).clamp(0, activeCourses.length);
+        final chunk = activeCourses.sublist(start, end);
+
+        statusBanner = '同步中（$doneCount/${activeCourses.length}）…';
         notifyListeners();
 
-        // 增量优化：任务点进度和课程资料 12 小时内已拉取过则跳过，日常刷新只更新作业与考试
-        final staleExtras = forceFull ||
-            c.lastSyncedAt == null ||
-            now.difference(c.lastSyncedAt!).inHours >= 12;
-        final shouldFetchExtras =
-            c.trackingMode == CourseTrackingMode.full && staleExtras;
+        final results = await Future.wait(
+          chunk.map((c) async {
+            final staleExtras = forceFull ||
+                c.lastSyncedAt == null ||
+                now.difference(c.lastSyncedAt!).inHours >= 12;
+            final shouldFetchExtras =
+                c.trackingMode == CourseTrackingMode.full && staleExtras;
+            final shouldFetchExams = forceFull ||
+                c.lastSyncedAt == null ||
+                now.difference(c.lastSyncedAt!).inMinutes >= 30 ||
+                pendingExamCourseIds.contains(c.id);
 
-        try {
-          final bundle = await _chaoxing.syncCourse(
-            course: c,
-            cookieHeader: cookie,
-            fetchTaskPoints: shouldFetchExtras,
-            fetchFiles: shouldFetchExtras,
-            onAudit: _recordAudit,
-          );
-          await _db.updateCourse(bundle.course);
-          await _db.upsertTasksPreservingFlags(bundle.tasks);
-          await _db.upsertGradeStubsPreservingCache(bundle.gradeStubs);
-          if (shouldFetchExtras) {
-            await _db.replaceCourseFiles(c.id, bundle.files);
+            try {
+              final bundle = await _chaoxing.syncCourse(
+                course: c,
+                cookieHeader: cookie,
+                fetchTaskPoints: shouldFetchExtras,
+                fetchFiles: shouldFetchExtras,
+                fetchExams: shouldFetchExams,
+                onAudit: _recordAudit,
+              );
+              return (
+                course: c,
+                bundle: bundle,
+                fetchExtras: shouldFetchExtras,
+                error: null as Object?,
+              );
+            } on SessionExpiredException {
+              rethrow;
+            } on RiskControlException {
+              rethrow;
+            } catch (e) {
+              return (
+                course: c,
+                bundle: null,
+                fetchExtras: false,
+                error: e as Object?,
+              );
+            }
+          }),
+        );
+
+        final changedTasks = <TaskItem>[];
+        final changedStubs = <GradeItem>[];
+        var chunkUiDirty = false;
+
+        for (final r in results) {
+          doneCount++;
+          if (r.bundle != null) {
+            await _db.updateCourse(r.bundle!.course);
+            for (final incoming in r.bundle!.tasks) {
+              final prev = prevTasksMap[incoming.id];
+              if (prev == null) {
+                addedTasksCount++;
+                changedTasks.add(incoming);
+                prevTasksMap[incoming.id] = incoming;
+              } else if (hasTaskMeaningfulChange(prev, incoming)) {
+                if (!prev.status.isDone && incoming.status.isDone) {
+                  newlySubmittedCount++;
+                } else {
+                  otherUpdatedCount++;
+                }
+                changedTasks.add(incoming);
+                prevTasksMap[incoming.id] = incoming;
+              }
+            }
+            for (final stub in r.bundle!.gradeStubs) {
+              final prevGrade = prevGradesMap[stub.taskId];
+              if (prevGrade == null || _hasGradeStubChange(prevGrade, stub)) {
+                changedStubs.add(stub);
+                prevGradesMap[stub.taskId] = stub;
+              }
+            }
+            if (r.fetchExtras) {
+              await _db.replaceCourseFiles(r.course.id, r.bundle!.files);
+              chunkUiDirty = true;
+            }
+          } else {
+            failedCourses++;
           }
-        } on SessionExpiredException {
-          rethrow;
-        } on RiskControlException {
-          rethrow;
-        } catch (_) {
-          // 单门课程网络波动不影响其余课程继续同步
-          failedCourses++;
+        }
+
+        if (changedTasks.isNotEmpty) {
+          await _db.upsertTasksPreservingFlags(changedTasks);
+          chunkUiDirty = true;
+        }
+        if (changedStubs.isNotEmpty) {
+          await _db.upsertGradeStubsPreservingCache(changedStubs);
+          chunkUiDirty = true;
+        }
+
+        // 本批有真实变动（例如刚交的作业已变状态）立刻刷新界面，无需等剩余批次
+        if (chunkUiDirty) {
+          await _reloadFromDb();
+          notifyListeners();
         }
       }
 
+      // 持久化 6 小时课程入口令牌，下次冷启动依然直连 work/list
+      await _db.setPref(
+        'chaoxing_token_cache_v1',
+        _chaoxing.exportTokenCacheJson(),
+      );
+
       await _reloadFromDb();
+      final elapsedSec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
       if (activeCourses.isEmpty) {
         statusBanner = '学习通同步完成（0 门课程，可在「工具」页同步日志核对账号）';
       } else if (failedCourses > 0) {
         statusBanner =
-            '学习通同步完成（${activeCourses.length - failedCourses}/${activeCourses.length} 门成功，失败课程下次自动重试）';
+            '同步完成（${elapsedSec}s，${activeCourses.length - failedCourses}/${activeCourses.length} 门成功）';
       } else {
-        statusBanner = '学习通同步完成（${activeCourses.length} 门课程）';
+        final diffParts = <String>[];
+        if (newlySubmittedCount > 0) diffParts.add('$newlySubmittedCount 项已交更新');
+        if (addedTasksCount > 0) diffParts.add('新增 $addedTasksCount 项');
+        if (otherUpdatedCount > 0) diffParts.add('变动 $otherUpdatedCount 项');
+        statusBanner = diffParts.isEmpty
+            ? '学习通已是最新（${elapsedSec}s）'
+            : '同步完成（${elapsedSec}s）：${diffParts.join(' · ')}';
       }
     } on SessionExpiredException catch (e) {
       lastError = e.message;
@@ -669,5 +842,61 @@ class AppController extends ChangeNotifier {
       subject: '高校 DDL 助手 · 作业与考试日历',
     );
     return targets.length;
+  }
+
+  // -------------------- AI 整理与识图引擎（云端官方 Key + 本地离线小模型） --------------------
+
+  Future<void> saveCloudAiSettings({
+    required CloudAiConfig config,
+    String? apiKey,
+  }) async {
+    cloudAiConfig = config;
+    await _db.setPref('ai_preset_id', config.presetId);
+    await _db.setPref('ai_custom_base_url', config.customBaseUrl.trim());
+    await _db.setPref('ai_custom_model', config.customModel.trim());
+    if (apiKey != null && apiKey.trim().isNotEmpty) {
+      await _sessionStore.saveCloudAiKey(apiKey.trim());
+      hasCloudAiKey = true;
+    }
+    notifyListeners();
+  }
+
+  Future<void> clearCloudAiKey() async {
+    await _sessionStore.clearCloudAiKey();
+    hasCloudAiKey = false;
+    notifyListeners();
+  }
+
+  Future<String> testCloudAiConnection({
+    CloudAiConfig? overrideConfig,
+    String? overrideApiKey,
+  }) async {
+    final cfg = overrideConfig ?? cloudAiConfig;
+    final key = (overrideApiKey != null && overrideApiKey.trim().isNotEmpty)
+        ? overrideApiKey.trim()
+        : (await _sessionStore.readCloudAiKey() ?? '');
+    return _cloudAi.testConnection(config: cfg, apiKey: key);
+  }
+
+  Future<List<ParsedTaskDraft>> extractWithCloudAiText(String rawText) async {
+    final key = await _sessionStore.readCloudAiKey() ?? '';
+    return _cloudAi.extractFromText(
+      config: cloudAiConfig,
+      apiKey: key,
+      text: rawText,
+    );
+  }
+
+  Future<List<ParsedTaskDraft>> extractWithCloudAiImage({
+    required String imagePath,
+    String? fallbackOcrText,
+  }) async {
+    final key = await _sessionStore.readCloudAiKey() ?? '';
+    return _cloudAi.extractFromImage(
+      config: cloudAiConfig,
+      apiKey: key,
+      imagePath: imagePath,
+      fallbackOcrText: fallbackOcrText,
+    );
   }
 }

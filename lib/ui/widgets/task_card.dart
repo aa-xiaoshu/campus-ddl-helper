@@ -99,45 +99,22 @@ class TaskCard extends StatelessWidget {
     final isLocal = task.id.startsWith('local:');
     final sourceLabel = _sourcePillLabel();
 
-    return Dismissible(
-      key: ValueKey('dismiss_${task.id}'),
-      direction: DismissDirection.endToStart,
-      onDismissed: (_) => onHide(),
-      background: Container(
-        alignment: Alignment.centerRight,
-        padding: const EdgeInsets.only(right: 20),
-        decoration: BoxDecoration(
-          color: AppPalette.inkSecondary,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: const Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.visibility_off_outlined, color: Colors.white, size: 18),
-            SizedBox(width: 6),
-            Text(
-              '不展示此条',
-              style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
-            ),
-          ],
+    return Material(
+      color: AppPalette.surfaceCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: task.isPinned
+              ? AppPalette.cobaltBrand.withValues(alpha: 0.45)
+              : AppPalette.hairline,
         ),
       ),
-      child: Material(
-        color: AppPalette.surfaceCard,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(
-            color: task.isPinned
-                ? AppPalette.cobaltBrand.withValues(alpha: 0.45)
-                : AppPalette.hairline,
-          ),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: isLocal
-              ? (onEditLocal ?? onToggleDone)
-              : (onOpenExternal ?? onToggleDone),
-          child: Padding(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: isLocal
+            ? (onEditLocal ?? onToggleDone)
+            : (onOpenExternal ?? onToggleDone),
+        child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 11, 4, 11),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -388,8 +365,7 @@ class TaskCard extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
+      );
   }
 }
 
