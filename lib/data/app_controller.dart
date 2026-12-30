@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -8,16 +9,19 @@ import 'package:share_plus/share_plus.dart';
 import '../adapters/chaoxing/chaoxing_adapter.dart';
 import '../adapters/yuketang/yuketang_adapter.dart';
 import '../adapters/zhihuishu/zhihuishu_parser.dart';
+import '../core/models/appearance_config.dart';
 import '../core/models/audit_log_entry.dart';
 import '../core/models/course_file.dart';
 import '../core/models/course_item.dart';
 import '../core/models/grade_item.dart';
 import '../core/models/task_item.dart';
+import '../services/backup_service.dart';
 import '../services/chinese_notice_parser.dart';
 import '../services/cloud_ai_service.dart';
 import '../services/home_widget_service.dart';
 import '../services/ics_export_service.dart';
 import '../services/local_attachment_service.dart';
+import '../services/local_reminder_service.dart';
 import 'local_database.dart';
 import 'secure_session_store.dart';
 
@@ -29,6 +33,59 @@ class ZhihuishuImportSummary {
 
   final int coursesImported;
   final int tasksImported;
+}
+
+class ImportDraftsResult {
+  const ImportDraftsResult({
+    required this.added,
+    required this.updated,
+    required this.skippedDuplicates,
+  });
+
+  final int added;
+  final int updated;
+  final int skippedDuplicates;
+
+  String toToastMessage() {
+    final parts = <String>[];
+    if (added > 0) parts.add('新增 $added 条');
+    if (updated > 0) parts.add('更新 $updated 条改期');
+    if (skippedDuplicates > 0) parts.add('跳过 $skippedDuplicates 条重复');
+    if (parts.isEmpty) return '所选条目均已存在，未重复导入';
+    return '导入完成：${parts.join('，')}';
+  }
+}
+
+class DeadlineChangeNotice {
+  const DeadlineChangeNotice({
+    required this.taskId,
+    required this.title,
+    this.courseName,
+    required this.oldDeadline,
+    required this.newDeadline,
+  });
+
+  final String taskId;
+  final String title;
+  final String? courseName;
+  final DateTime oldDeadline;
+  final DateTime newDeadline;
+
+  bool get isEarlier => newDeadline.isBefore(oldDeadline);
+  Duration get delta => newDeadline.difference(oldDeadline).abs();
+
+  String formatDelta() {
+    final d = delta;
+    if (d.inDays >= 1) {
+      final h = d.inHours % 24;
+      return h > 0 ? '${d.inDays}天$h小时' : '${d.inDays}天';
+    }
+    if (d.inHours >= 1) {
+      final m = d.inMinutes % 60;
+      return m > 0 ? '${d.inHours}小时$m分' : '${d.inHours}小时';
+    }
+    return '${d.inMinutes}分钟';
+  }
 }
 
 /// 全局状态控制器：协调本地 SQLite、Keystore 会话、三级展示开关、
@@ -65,11 +122,92 @@ class AppController extends ChangeNotifier {
   CloudAiConfig cloudAiConfig = const CloudAiConfig();
   bool hasCloudAiKey = false;
 
+  // 本地定时截止提醒配置（原生 AlarmManager，默认关闭，由用户按需开启）
+  ReminderConfig reminderConfig = const ReminderConfig();
+  int scheduledReminderCount = 0;
+
+  // 考试周每科复习进度（0~100，按 taskId 持久化在 SQLite prefs）
+  final Map<String, int> _examReviewProgress = {};
+
+  // 外观与背景个性化设置（背景图 + 护眼纯色 + 蒙层/卡片透明度）
+  AppearanceConfig appearanceConfig = const AppearanceConfig();
+
+  String get appearanceSummary {
+    if (appearanceConfig.hasBackgroundImage) {
+      final cardPct = (appearanceConfig.cardOpacity * 100).round();
+      final veilPct = (appearanceConfig.overlayOpacity * 100).round();
+      return '自定义背景图 · 卡片不透明 $cardPct% · 蒙层 $veilPct%';
+    }
+    return '底色：${appearanceConfig.preset.label}';
+  }
+
+  int examReviewProgressFor(String taskId) =>
+      (_examReviewProgress[taskId] ?? 0).clamp(0, 100);
+
+  /// 全部可见的考试条目（含待考与已考，按开考时间升序排，供「考试周」专属视图使用）
+  List<TaskItem> get visibleExamTasks {
+    final hiddenCourses = _hiddenCourseIds;
+    final list = _tasks.where((t) {
+      if (t.isHidden) return false;
+      if (t.kind != TaskKind.exam) return false;
+      if (t.courseId != null && hiddenCourses.contains(t.courseId)) return false;
+      return true;
+    }).toList();
+    list.sort((a, b) {
+      if (a.status.isDone != b.status.isDone) return a.status.isDone ? 1 : -1;
+      if (a.deadline != null && b.deadline != null) {
+        return a.deadline!.compareTo(b.deadline!);
+      }
+      if (a.deadline != null) return -1;
+      if (b.deadline != null) return 1;
+      return a.title.compareTo(b.title);
+    });
+    return list;
+  }
+
+  String get reminderSummary {
+    if (!reminderConfig.enabled) return '默认关闭（按需开启）';
+    final leads = reminderConfig.activeLeads();
+    if (leads.isEmpty) return '已开启（未勾选提醒时间点）';
+    final labels = leads.map(LocalReminderService.formatLeadLabel).join(' / ');
+    return '已开启 · 提前 $labels';
+  }
+
+  // 独立分资源同步成功时间戳（防止高频刷作业把考试/任务点/资料的冷却时间误重置）
+  DateTime? _chaoxingCourseListSyncedAt;
+  final Map<String, DateTime> _chaoxingExamSyncedAt = {};
+  final Map<String, DateTime> _chaoxingExtrasSyncedAt = {};
+
+  // 最近一次同步检测到的截止时间变更（DDL 提前/延后告警）
+  List<DeadlineChangeNotice> recentDeadlineChanges = const [];
+
+  void dismissDeadlineChanges() {
+    if (recentDeadlineChanges.isEmpty) return;
+    recentDeadlineChanges = const [];
+    notifyListeners();
+  }
+
+  /// 统一判断某类独立资源是否需要重新拉取（仅以该资源上次真正成功拉取时间为准）
+  static bool isResourceStale(
+    DateTime? lastSuccessAt,
+    DateTime now,
+    Duration ttl,
+  ) {
+    return lastSuccessAt == null || now.difference(lastSuccessAt) >= ttl;
+  }
+
+  /// 读取某门课程最近一次成功拉取考试的时间（供单元测试与调试核对）
+  DateTime? lastExamSyncedAtFor(String courseId) =>
+      _chaoxingExamSyncedAt[courseId];
+
+  DateTime? lastExtrasSyncedAtFor(String courseId) =>
+      _chaoxingExtrasSyncedAt[courseId];
+
   String get aiEngineSummary {
     if (hasCloudAiKey) {
       return '已启用：${cloudAiConfig.preset.name}';
     }
-    return '可选启用：免费官方视觉模型（智谱 GLM-4V-Flash 等）';
+    return '可选启用：免费官方视觉模型（智谱 GLM-4.6V-Flash 等）';
   }
 
   List<CourseItem> _courses = const [];
@@ -154,7 +292,11 @@ class AppController extends ChangeNotifier {
       showManualTodos = prefs['show_manual'] != '0';
       showCompletedInAgenda = prefs['show_completed'] == '1';
       showTaskPointBars = prefs['show_task_points'] != '0';
+      reminderConfig = ReminderConfig.fromPrefs(prefs);
+      appearanceConfig = AppearanceConfig.fromPrefs(prefs);
+      _loadExamReviewProgress(prefs['exam_review_progress_v1']);
       _chaoxing.importTokenCacheJson(prefs['chaoxing_token_cache_v1']);
+      _loadChaoxingSyncStamps(prefs['chaoxing_sync_stamps_v1']);
 
       cloudAiConfig = CloudAiConfig(
         presetId: prefs['ai_preset_id'] ?? 'zhipu_free',
@@ -190,6 +332,113 @@ class AppController extends ChangeNotifier {
   Future<void> _syncWidget() async {
     final pending = visibleAgendaTasks.where((t) => !t.status.isDone).toList();
     await HomeWidgetService.syncTopTasks(pending);
+    scheduledReminderCount = await LocalReminderService.syncReminders(
+      visiblePendingTasks: pending,
+      config: reminderConfig,
+    );
+  }
+
+  Future<void> updateReminderConfig(ReminderConfig next) async {
+    reminderConfig = next;
+    for (final entry in next.toPrefs().entries) {
+      await _db.setPref(entry.key, entry.value);
+    }
+    await _syncWidget();
+    notifyListeners();
+  }
+
+  void _loadExamReviewProgress(String? raw) {
+    _examReviewProgress.clear();
+    if (raw == null || raw.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      decoded.forEach((k, v) {
+        if (v is num) {
+          _examReviewProgress[k.toString()] = v.toInt().clamp(0, 100);
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> setExamReviewProgress(String taskId, int percent) async {
+    _examReviewProgress[taskId] = percent.clamp(0, 100);
+    await _db.setPref(
+      'exam_review_progress_v1',
+      jsonEncode(_examReviewProgress),
+    );
+    notifyListeners();
+  }
+
+  Future<void> updateAppearanceConfig(AppearanceConfig next) async {
+    appearanceConfig = next;
+    for (final entry in next.toPrefs().entries) {
+      await _db.setPref(entry.key, entry.value);
+    }
+    notifyListeners();
+  }
+
+  /// 将相册选中的背景图复制到应用私有目录，防止系统相册清理后背景丢失
+  Future<void> setBackgroundImageFromPickedPath(String pickedPath) async {
+    final src = File(pickedPath);
+    if (!await src.exists()) return;
+    final dir = await getApplicationDocumentsDirectory();
+    final wpDir = Directory('${dir.path}/wallpapers');
+    if (!await wpDir.exists()) {
+      await wpDir.create(recursive: true);
+    }
+    final oldPath = appearanceConfig.backgroundImagePath;
+    final ext = pickedPath.toLowerCase().endsWith('.png') ? '.png' : '.jpg';
+    final destPath =
+        '${wpDir.path}/bg_${DateTime.now().millisecondsSinceEpoch}$ext';
+    await src.copy(destPath);
+
+    await updateAppearanceConfig(
+      appearanceConfig.copyWith(backgroundImagePath: destPath),
+    );
+
+    if (oldPath != null && oldPath.isNotEmpty && oldPath != destPath) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) await oldFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> clearBackgroundImage() async {
+    final oldPath = appearanceConfig.backgroundImagePath;
+    await updateAppearanceConfig(
+      appearanceConfig.copyWith(clearBackgroundImage: true),
+    );
+    if (oldPath != null && oldPath.isNotEmpty) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) await oldFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> resetAppearance() async {
+    await clearBackgroundImage();
+    await updateAppearanceConfig(const AppearanceConfig());
+  }
+
+  /// 为任意待办/考试（含学习通/雨课堂同步的考试）绑定或移除本地复习资料附件
+  Future<void> setTaskAttachment(
+    TaskItem task, {
+    String? attachmentPath,
+    String? attachmentName,
+  }) async {
+    final clear = attachmentPath == null || attachmentPath.trim().isEmpty;
+    final updated = task.copyWith(
+      attachmentPath: attachmentPath,
+      attachmentName: attachmentName,
+      clearAttachment: clear,
+      updatedAt: DateTime.now(),
+    );
+    await _db.saveTask(updated);
+    await _reloadFromDb();
+    notifyListeners();
   }
 
   // -------------------- 三级展示开关控制 --------------------
@@ -298,27 +547,115 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<int> importDrafts(
+  Future<ImportDraftsResult> importDrafts(
     List<ParsedTaskDraft> drafts, {
     required TaskSource source,
     String? attachmentPath,
     String? attachmentName,
   }) async {
+    String normKey(String s) =>
+        s.trim().toLowerCase().replaceAll(RegExp(r'[\s\-_《》【】()（）]'), '');
+
+    var added = 0;
+    var updated = 0;
+    var skipped = 0;
+    final now = DateTime.now();
+
+    final workingTasks = List<TaskItem>.from(_tasks);
     for (final d in drafts) {
-      await addManualTask(
-        title: d.title,
+      final cleanTitle = d.title.trim();
+      if (cleanTitle.isEmpty) continue;
+      final incomingKey = normKey(cleanTitle);
+
+      TaskItem? matched;
+      for (final existing in workingTasks) {
+        if (existing.isHidden) continue;
+        if (existing.kind != d.kind) continue;
+        if (normKey(existing.title) != incomingKey) continue;
+        if (existing.courseName != null &&
+            existing.courseName!.trim().isNotEmpty &&
+            d.courseName != null &&
+            d.courseName!.trim().isNotEmpty &&
+            normKey(existing.courseName!) != normKey(d.courseName!)) {
+          continue;
+        }
+        matched = existing;
+        break;
+      }
+
+      if (matched != null) {
+        final sameDeadline = (matched.deadline == null && d.deadline == null) ||
+            (matched.deadline != null &&
+                d.deadline != null &&
+                matched.deadline!.difference(d.deadline!).inMinutes.abs() < 2);
+        if (sameDeadline) {
+          skipped++;
+          continue;
+        }
+        // 已有同名本地条目但日期发生改期：原地更新截止时间而非制造重复卡片
+        if (matched.id.startsWith('local:') && d.deadline != null) {
+          final revised = matched.copyWith(
+            deadline: d.deadline,
+            location: (d.location != null && d.location!.trim().isNotEmpty)
+                ? d.location!.trim()
+                : matched.location,
+            seatNumber:
+                (d.seatNumber != null && d.seatNumber!.trim().isNotEmpty)
+                    ? d.seatNumber!.trim()
+                    : matched.seatNumber,
+            note: (d.note != null && d.note!.trim().isNotEmpty)
+                ? d.note!.trim()
+                : matched.note,
+            updatedAt: now,
+          );
+          await _db.saveTask(revised);
+          workingTasks.removeWhere((t) => t.id == revised.id);
+          workingTasks.add(revised);
+          updated++;
+          continue;
+        }
+        skipped++;
+        continue;
+      }
+
+      final id =
+          'local:${now.microsecondsSinceEpoch}_${added}_${cleanTitle.hashCode.abs()}';
+      final created = TaskItem(
+        id: id,
+        title: cleanTitle,
         kind: d.kind,
         source: source,
-        courseName: d.courseName,
+        status: TaskStatus.pending,
+        courseName:
+            d.courseName?.trim().isEmpty == true ? null : d.courseName?.trim(),
         deadline: d.deadline,
-        location: d.location,
-        seatNumber: d.seatNumber,
-        note: d.note,
-        attachmentPath: attachmentPath,
-        attachmentName: attachmentName,
+        location:
+            d.location?.trim().isEmpty == true ? null : d.location?.trim(),
+        seatNumber:
+            d.seatNumber?.trim().isEmpty == true ? null : d.seatNumber?.trim(),
+        note: d.note?.trim().isEmpty == true ? null : d.note?.trim(),
+        attachmentPath: attachmentPath?.trim().isEmpty == true
+            ? null
+            : attachmentPath?.trim(),
+        attachmentName: attachmentName?.trim().isEmpty == true
+            ? null
+            : attachmentName?.trim(),
+        updatedAt: now,
       );
+      await _db.saveTask(created);
+      workingTasks.add(created);
+      added++;
     }
-    return drafts.length;
+
+    if (added > 0 || updated > 0) {
+      await _reloadFromDb();
+      notifyListeners();
+    }
+    return ImportDraftsResult(
+      added: added,
+      updated: updated,
+      skippedDuplicates: skipped,
+    );
   }
 
   /// 将用户在知到官方网页主动提取的可视课程与 DDL 合并入库（保留隐藏/追踪设置）
@@ -385,9 +722,62 @@ class AppController extends ChangeNotifier {
 
   // -------------------- 学习通与雨课堂会话管理 + 低频只读同步 --------------------
 
+  void _loadChaoxingSyncStamps(String? raw) {
+    _chaoxingCourseListSyncedAt = null;
+    _chaoxingExamSyncedAt.clear();
+    _chaoxingExtrasSyncedAt.clear();
+    if (raw == null || raw.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final courseListMs = decoded['courseListMs'];
+      if (courseListMs is int) {
+        _chaoxingCourseListSyncedAt =
+            DateTime.fromMillisecondsSinceEpoch(courseListMs);
+      }
+      final exams = decoded['exams'];
+      if (exams is Map) {
+        exams.forEach((k, v) {
+          if (v is int) {
+            _chaoxingExamSyncedAt[k.toString()] =
+                DateTime.fromMillisecondsSinceEpoch(v);
+          }
+        });
+      }
+      final extras = decoded['extras'];
+      if (extras is Map) {
+        extras.forEach((k, v) {
+          if (v is int) {
+            _chaoxingExtrasSyncedAt[k.toString()] =
+                DateTime.fromMillisecondsSinceEpoch(v);
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveChaoxingSyncStamps() async {
+    final payload = <String, Object?>{
+      'courseListMs': _chaoxingCourseListSyncedAt?.millisecondsSinceEpoch,
+      'exams': {
+        for (final e in _chaoxingExamSyncedAt.entries)
+          e.key: e.value.millisecondsSinceEpoch,
+      },
+      'extras': {
+        for (final e in _chaoxingExtrasSyncedAt.entries)
+          e.key: e.value.millisecondsSinceEpoch,
+      },
+    };
+    await _db.setPref('chaoxing_sync_stamps_v1', jsonEncode(payload));
+  }
+
   Future<void> saveChaoxingCookieAndSync(String cookie) async {
     _chaoxing.clearTokenCache();
+    _chaoxingCourseListSyncedAt = null;
+    _chaoxingExamSyncedAt.clear();
+    _chaoxingExtrasSyncedAt.clear();
     await _db.setPref('chaoxing_token_cache_v1', '');
+    await _db.setPref('chaoxing_sync_stamps_v1', '');
     await _sessionStore.saveChaoxingCookie(cookie);
     hasChaoxingSession = true;
     lastError = null;
@@ -397,7 +787,11 @@ class AppController extends ChangeNotifier {
 
   Future<void> disconnectChaoxing() async {
     _chaoxing.clearTokenCache();
+    _chaoxingCourseListSyncedAt = null;
+    _chaoxingExamSyncedAt.clear();
+    _chaoxingExtrasSyncedAt.clear();
     await _db.setPref('chaoxing_token_cache_v1', '');
+    await _db.setPref('chaoxing_sync_stamps_v1', '');
     await _sessionStore.clearChaoxingCookie();
     hasChaoxingSession = false;
     statusBanner = '已清除本地学习通登录态';
@@ -466,7 +860,10 @@ class AppController extends ChangeNotifier {
     return false;
   }
 
-  Future<void> syncChaoxing({bool forceFull = false}) async {
+  Future<void> syncChaoxing({
+    bool forceFull = false,
+    DateTime? nowOverride,
+  }) async {
     if (isSyncing) return;
     final cookie = await _sessionStore.readChaoxingCookie();
     if (cookie == null || cookie.isEmpty) {
@@ -476,6 +873,7 @@ class AppController extends ChangeNotifier {
     }
 
     final sw = Stopwatch()..start();
+    final now = nowOverride ?? DateTime.now();
     isSyncing = true;
     lastError = null;
     statusBanner = '正在增量同步学习通…';
@@ -485,16 +883,17 @@ class AppController extends ChangeNotifier {
     var addedTasksCount = 0;
     var newlySubmittedCount = 0;
     var otherUpdatedCount = 0;
+    final detectedDeadlineChanges = <DeadlineChangeNotice>[];
 
     try {
       final existingChaoxing =
           _courses.where((c) => c.platform == 'chaoxing').toList();
       final needRefreshCourseList = forceFull ||
           existingChaoxing.isEmpty ||
-          existingChaoxing.every(
-            (c) =>
-                c.lastSyncedAt == null ||
-                DateTime.now().difference(c.lastSyncedAt!).inHours >= 6,
+          isResourceStale(
+            _chaoxingCourseListSyncedAt,
+            now,
+            const Duration(hours: 6),
           );
 
       if (needRefreshCourseList) {
@@ -503,6 +902,7 @@ class AppController extends ChangeNotifier {
           onAudit: _recordAudit,
         );
         await _db.upsertCoursesPreservingSettings(fetchedCourses);
+        _chaoxingCourseListSyncedAt = now;
         _courses = await _db.getAllCourses();
         notifyListeners();
       }
@@ -538,12 +938,11 @@ class AppController extends ChangeNotifier {
         for (final g in _grades) g.taskId: g,
       };
 
-      final now = DateTime.now();
       if (forceFull) {
         _chaoxing.clearTokenCache();
       }
 
-      // 3 路受控并发 + 持久化令牌缓存 + 字段级增量比对 + 分批即时刷新 UI
+      // 3 路受控并发 + 独立资源时间戳 + 字段级增量比对 + DDL 变更告警
       var doneCount = 0;
       const chunkSize = 3;
       for (var start = 0; start < activeCourses.length; start += chunkSize) {
@@ -556,14 +955,20 @@ class AppController extends ChangeNotifier {
         final results = await Future.wait(
           chunk.map((c) async {
             final staleExtras = forceFull ||
-                c.lastSyncedAt == null ||
-                now.difference(c.lastSyncedAt!).inHours >= 12;
+                isResourceStale(
+                  _chaoxingExtrasSyncedAt[c.id],
+                  now,
+                  const Duration(hours: 12),
+                );
             final shouldFetchExtras =
                 c.trackingMode == CourseTrackingMode.full && staleExtras;
             final shouldFetchExams = forceFull ||
-                c.lastSyncedAt == null ||
-                now.difference(c.lastSyncedAt!).inMinutes >= 30 ||
-                pendingExamCourseIds.contains(c.id);
+                pendingExamCourseIds.contains(c.id) ||
+                isResourceStale(
+                  _chaoxingExamSyncedAt[c.id],
+                  now,
+                  const Duration(minutes: 30),
+                );
 
             try {
               final bundle = await _chaoxing.syncCourse(
@@ -577,6 +982,7 @@ class AppController extends ChangeNotifier {
               return (
                 course: c,
                 bundle: bundle,
+                fetchExams: shouldFetchExams,
                 fetchExtras: shouldFetchExtras,
                 error: null as Object?,
               );
@@ -588,6 +994,7 @@ class AppController extends ChangeNotifier {
               return (
                 course: c,
                 bundle: null,
+                fetchExams: false,
                 fetchExtras: false,
                 error: e as Object?,
               );
@@ -603,6 +1010,12 @@ class AppController extends ChangeNotifier {
           doneCount++;
           if (r.bundle != null) {
             await _db.updateCourse(r.bundle!.course);
+            if (r.fetchExams) {
+              _chaoxingExamSyncedAt[r.course.id] = now;
+            }
+            if (r.fetchExtras) {
+              _chaoxingExtrasSyncedAt[r.course.id] = now;
+            }
             for (final incoming in r.bundle!.tasks) {
               final prev = prevTasksMap[incoming.id];
               if (prev == null) {
@@ -614,6 +1027,25 @@ class AppController extends ChangeNotifier {
                   newlySubmittedCount++;
                 } else {
                   otherUpdatedCount++;
+                }
+                // 检测未完成任务的真实截止时间变动（>= 5 分钟，规避相对倒计时分钟取整抖动）
+                if (!incoming.status.isDone &&
+                    prev.deadline != null &&
+                    incoming.deadline != null &&
+                    prev.deadline!
+                            .difference(incoming.deadline!)
+                            .inMinutes
+                            .abs() >=
+                        5) {
+                  detectedDeadlineChanges.add(
+                    DeadlineChangeNotice(
+                      taskId: incoming.id,
+                      title: incoming.title,
+                      courseName: incoming.courseName,
+                      oldDeadline: prev.deadline!,
+                      newDeadline: incoming.deadline!,
+                    ),
+                  );
                 }
                 changedTasks.add(incoming);
                 prevTasksMap[incoming.id] = incoming;
@@ -651,11 +1083,16 @@ class AppController extends ChangeNotifier {
         }
       }
 
-      // 持久化 6 小时课程入口令牌，下次冷启动依然直连 work/list
+      // 持久化 6 小时课程入口令牌与各资源独立同步时间戳
       await _db.setPref(
         'chaoxing_token_cache_v1',
         _chaoxing.exportTokenCacheJson(),
       );
+      await _saveChaoxingSyncStamps();
+
+      if (detectedDeadlineChanges.isNotEmpty) {
+        recentDeadlineChanges = detectedDeadlineChanges;
+      }
 
       await _reloadFromDb();
       final elapsedSec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
@@ -665,10 +1102,15 @@ class AppController extends ChangeNotifier {
         statusBanner =
             '同步完成（${elapsedSec}s，${activeCourses.length - failedCourses}/${activeCourses.length} 门成功）';
       } else {
+        final earlierCount =
+            detectedDeadlineChanges.where((c) => c.isEarlier).length;
         final diffParts = <String>[];
-        if (newlySubmittedCount > 0) diffParts.add('$newlySubmittedCount 项已交更新');
         if (addedTasksCount > 0) diffParts.add('新增 $addedTasksCount 项');
-        if (otherUpdatedCount > 0) diffParts.add('变动 $otherUpdatedCount 项');
+        if (newlySubmittedCount > 0) diffParts.add('$newlySubmittedCount 项已交更新');
+        if (earlierCount > 0) diffParts.add('$earlierCount 项截止提前');
+        if (otherUpdatedCount > 0 && earlierCount == 0) {
+          diffParts.add('变动 $otherUpdatedCount 项');
+        }
         statusBanner = diffParts.isEmpty
             ? '学习通已是最新（${elapsedSec}s）'
             : '同步完成（${elapsedSec}s）：${diffParts.join(' · ')}';
@@ -869,6 +1311,79 @@ class AppController extends ChangeNotifier {
       subject: '高校 DDL 助手 · 作业与考试日历',
     );
     return targets.length;
+  }
+
+  /// 导出版本化本地数据备份 JSON（严禁包含 Cookie、API Key 或带授权参数的链接）
+  Future<int> exportAndShareBackup() async {
+    final prefs = await _db.getAllPrefs();
+    final jsonText = BackupService.encodeBackupJson(
+      courses: _courses,
+      tasks: _tasks,
+      grades: _grades,
+      prefs: prefs,
+    );
+    final now = DateTime.now();
+    String two(int n) => n.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${two(now.month)}${two(now.day)}_${two(now.hour)}${two(now.minute)}';
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/campus_ddl_backup_$stamp.json');
+    await file.writeAsString(jsonText);
+    await Share.shareXFiles(
+      [XFile(file.path, mimeType: 'application/json')],
+      subject: '高校 DDL 助手本地备份（不含账号密码与密钥）',
+    );
+    return _tasks.length;
+  }
+
+  /// 从 JSON 备份文件合并恢复数据（按 ID 去重合并，绝不清空现有数据）
+  Future<BackupRestoreSummary> restoreFromBackupJson(String rawJson) async {
+    final payload = BackupService.decodeBackupJson(rawJson);
+
+    if (payload.courses.isNotEmpty) {
+      await _db.upsertCoursesPreservingSettings(payload.courses);
+    }
+
+    final existingTaskIds = _tasks.map((t) => t.id).toSet();
+    var restoredTasks = 0;
+    var skippedTasks = 0;
+    for (final t in payload.tasks) {
+      if (existingTaskIds.contains(t.id)) {
+        skippedTasks++;
+        continue;
+      }
+      await _db.saveTask(t);
+      existingTaskIds.add(t.id);
+      restoredTasks++;
+    }
+
+    if (payload.grades.isNotEmpty) {
+      await _db.upsertGradeStubsPreservingCache(payload.grades);
+    }
+
+    for (final entry in payload.prefs.entries) {
+      await _db.setPref(entry.key, entry.value);
+    }
+
+    // 重新应用恢复的展示偏好
+    final prefs = await _db.getAllPrefs();
+    showAssignments = prefs['show_assignments'] != '0';
+    showExams = prefs['show_exams'] != '0';
+    showManualTodos = prefs['show_manual'] != '0';
+    showCompletedInAgenda = prefs['show_completed'] == '1';
+    showTaskPointBars = prefs['show_task_points'] != '0';
+    reminderConfig = ReminderConfig.fromPrefs(prefs);
+    appearanceConfig = AppearanceConfig.fromPrefs(prefs);
+    _loadExamReviewProgress(prefs['exam_review_progress_v1']);
+
+    await _reloadFromDb();
+    notifyListeners();
+    return BackupRestoreSummary(
+      tasksRestored: restoredTasks,
+      coursesRestored: payload.courses.length,
+      gradesRestored: payload.grades.length,
+      skippedDuplicates: skippedTasks,
+    );
   }
 
   // -------------------- AI 整理与识图引擎（云端官方 Key + 本地离线小模型） --------------------

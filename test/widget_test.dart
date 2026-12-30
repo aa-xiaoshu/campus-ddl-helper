@@ -7,10 +7,15 @@ import 'package:campus_ddl/core/theme.dart';
 import 'package:campus_ddl/data/app_controller.dart';
 import 'package:campus_ddl/data/local_database.dart';
 import 'package:campus_ddl/data/secure_session_store.dart';
+import 'package:campus_ddl/services/chinese_notice_parser.dart';
+import 'package:campus_ddl/services/cloud_ai_service.dart';
 import 'package:campus_ddl/ui/pages/agenda_page.dart';
 import 'package:campus_ddl/ui/pages/ai_settings_page.dart';
+import 'package:campus_ddl/ui/pages/appearance_settings_page.dart';
 import 'package:campus_ddl/ui/pages/courses_page.dart';
+import 'package:campus_ddl/ui/pages/exam_week_page.dart';
 import 'package:campus_ddl/ui/pages/grades_page.dart';
+import 'package:campus_ddl/ui/pages/reminder_settings_page.dart';
 import 'package:campus_ddl/ui/widgets/add_task_sheet.dart';
 import 'package:campus_ddl/ui/widgets/task_card.dart';
 import 'package:flutter/material.dart';
@@ -84,6 +89,10 @@ class _InMemoryDatabase extends LocalDatabase {
 }
 
 class _InMemorySessionStore extends SecureSessionStore {
+  _InMemorySessionStore({this.cloudAiKey});
+
+  String? cloudAiKey;
+
   @override
   Future<String?> readChaoxingCookie() async => null;
 
@@ -94,13 +103,49 @@ class _InMemorySessionStore extends SecureSessionStore {
   Future<String> readYuketangHost() async => 'changjiang.yuketang.cn';
 
   @override
-  Future<String?> readCloudAiKey() async => null;
+  Future<String?> readCloudAiKey() async => cloudAiKey;
+}
+
+class _SpyCloudAiService extends CloudAiService {
+  int imageCalls = 0;
+  int textCalls = 0;
+
+  @override
+  Future<List<ParsedTaskDraft>> extractFromImage({
+    required CloudAiConfig config,
+    required String apiKey,
+    required String imagePath,
+    String? fallbackOcrText,
+    DateTime? now,
+  }) async {
+    imageCalls++;
+    return const [];
+  }
+
+  @override
+  Future<List<ParsedTaskDraft>> extractFromText({
+    required CloudAiConfig config,
+    required String apiKey,
+    required String text,
+    DateTime? now,
+  }) async {
+    textCalls++;
+    return [
+      ParsedTaskDraft(
+        title: '云端整理结果',
+        kind: TaskKind.assignment,
+        deadline: DateTime(2027, 1, 8, 23, 59),
+      ),
+    ];
+  }
 }
 
 Future<AppController> _buildTestController({
   List<CourseItem>? courses,
   List<TaskItem>? tasks,
   List<GradeItem>? grades,
+  String? cloudAiKey,
+  CloudAiService? cloudAiService,
 }) async {
   final controller = AppController(
     database: _InMemoryDatabase(
@@ -108,7 +153,8 @@ Future<AppController> _buildTestController({
       tasks: tasks,
       grades: grades,
     ),
-    sessionStore: _InMemorySessionStore(),
+    sessionStore: _InMemorySessionStore(cloudAiKey: cloudAiKey),
+    cloudAiService: cloudAiService,
   );
   await controller.initialize();
   return controller;
@@ -122,6 +168,27 @@ void main() {
         .setMockMethodCallHandler(
       const MethodChannel('home_widget'),
       (MethodCall methodCall) async => true,
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      const MethodChannel('io.github.aaxiaoshu.campus_ddl/reminders'),
+      (MethodCall methodCall) async {
+        switch (methodCall.method) {
+          case 'syncReminders':
+            return 0;
+          case 'getStatus':
+            return <String, Object>{
+              'notificationsEnabled': true,
+              'exactAlarmAllowed': true,
+              'ignoringBatteryOptimizations': false,
+              'scheduledCount': 2,
+              'manufacturer': 'HUAWEI',
+              'sdkInt': 33,
+            };
+          default:
+            return true;
+        }
+      },
     );
   });
 
@@ -234,7 +301,7 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('待完成'), findsOneWidget);
     expect(find.text('24h 紧急'), findsOneWidget);
-    expect(find.text('近期考试'), findsOneWidget);
+    expect(find.text('考试周 ›'), findsOneWidget);
 
     // 验证首枚「作业」FilterChip 左侧留白 >= 16，绝不贴边裁切
     final assignmentChipRect =
@@ -407,7 +474,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('重新解析文本'), findsOneWidget);
-    expect(find.text('免费 AI 看图'), findsOneWidget);
+    expect(find.text('配置云端识别'), findsOneWidget);
     await tester.enterText(
       find.byType(TextField),
       '《概率论与数理统计》期末考试 2027-01-09 09:00-11:00 江安一教B座201 座位22号',
@@ -418,6 +485,59 @@ void main() {
     expect(find.text('2027-01-09 09:00'), findsOneWidget);
     expect(find.text('江安一教B座201'), findsOneWidget);
     expect(find.text('座 22号'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'AddTaskSheet OCR cloud upload requires explicit consent even when API key is configured',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final spyAi = _SpyCloudAiService();
+    final controller = await _buildTestController(
+      cloudAiKey: 'test-free-key',
+      cloudAiService: spyAi,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(body: AddTaskSheet(controller: controller)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('识图建卡'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byType(TextField),
+      '明晚8:00交计算机网络实验报告',
+    );
+    await tester.tap(find.text('重新解析文本'));
+    await tester.pumpAndSettle();
+    // 本地解析绝不触发云端调用
+    expect(spyAi.imageCalls, 0);
+    expect(spyAi.textCalls, 0);
+
+    // 点「云端识别」必须弹出确认对话框并显示目标域名，点「取消」产生 0 次云端调用
+    await tester.tap(find.text('云端识别'));
+    await tester.pumpAndSettle();
+    expect(find.text('将内容发给云端模型？'), findsOneWidget);
+    expect(find.textContaining('open.bigmodel.cn'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(spyAi.imageCalls, 0);
+    expect(spyAi.textCalls, 0);
+
+    // 再次点击并明确点「仅发送本次」后才允许调用云端接口
+    await tester.tap(find.text('云端识别'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('仅发送本次'));
+    await tester.pumpAndSettle();
+    expect(spyAi.textCalls, 1);
+    expect(find.text('云端整理结果'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -439,6 +559,148 @@ void main() {
     expect(find.text('AI 整理与识图引擎'), findsOneWidget);
     expect(find.text('3 步免费获取 Key 教程'), findsOneWidget);
     expect(find.text('打开智谱官网免费领 Key'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ReminderSettingsPage renders schedule toggles and self-check on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: ReminderSettingsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('定时提醒与自检'), findsOneWidget);
+    expect(find.text('开启本地定时提醒'), findsOneWidget);
+    // 默认关闭，展开前不展示提前量勾选；手动开启后再展示提前 3 天等选项
+    expect(controller.reminderConfig.enabled, isFalse);
+    expect(find.text('截止 / 开考前 3 天'), findsNothing);
+    await tester.tap(find.text('开启本地定时提醒'));
+    await tester.pumpAndSettle();
+    expect(controller.reminderConfig.enabled, isTrue);
+    expect(find.text('截止 / 开考前 3 天'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('发送一条 5 秒测试提醒（实测弹窗响铃）'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('发送一条 5 秒测试提醒（实测弹窗响铃）'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ExamWeekPage renders conflict banner, review progress, and attachments on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final now = DateTime.now();
+    final controller = await _buildTestController(
+      tasks: [
+        TaskItem(
+          id: 'local:exam_a',
+          title: '高等代数期末',
+          kind: TaskKind.exam,
+          source: TaskSource.manual,
+          status: TaskStatus.pending,
+          deadline: now.add(const Duration(days: 5, hours: 2)),
+          location: '江安一教A座302',
+          seatNumber: '18号',
+          attachmentPath: '/tmp/attachments/gaodai.pdf',
+          attachmentName: '高代复习提纲.pdf',
+          updatedAt: now,
+        ),
+        TaskItem(
+          id: 'local:exam_b',
+          title: '离散数学期末',
+          kind: TaskKind.exam,
+          source: TaskSource.manual,
+          status: TaskStatus.pending,
+          deadline: now.add(const Duration(days: 5, hours: 3)),
+          location: '江安一教B座101',
+          updatedAt: now,
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: ExamWeekPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('考试周'), findsOneWidget);
+    expect(find.text('检测到考试时间冲突，请立即核对教务安排'), findsOneWidget);
+    expect(find.text('高代复习提纲.pdf'), findsOneWidget);
+
+    await tester.tap(find.text('50%').first);
+    await tester.pumpAndSettle();
+    expect(controller.examReviewProgressFor('local:exam_a'), 50);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AddTaskSheet auto-parses shared text from WeChat/QQ on tab 1',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(
+          body: AddTaskSheet(
+            controller: controller,
+            initialTabIndex: 1,
+            initialSharedText: '《高等代数》期末考试 2027-01-08 14:30 江安一教A座302 座位18号',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('2027-01-08 14:30'), findsOneWidget);
+    expect(find.text('江安一教A座302'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('AppearanceSettingsPage lets user switch background preset cleanly on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: AppearanceSettingsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('外观与背景设置'), findsOneWidget);
+    expect(find.text('背景柔光蒙层'), findsOneWidget);
+    expect(find.text('卡片不透明度'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('晴空雾蓝'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.text('晴空雾蓝'));
+    await tester.pumpAndSettle();
+    expect(controller.appearanceConfig.presetId, 'mist_blue');
     expect(tester.takeException(), isNull);
   });
 }

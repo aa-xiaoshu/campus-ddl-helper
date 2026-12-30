@@ -73,22 +73,30 @@ class IcsExportService {
         _writeLine(buf, 'LOCATION:${_escape(task.location!)}');
       }
 
-      // 提前 24 小时 + 提前 2 小时双提醒
+      // VALARM 默认相对 DTSTART，而作业事件比实际截止时间早 30 分钟开始。
+      final offset = dueUtc.difference(startUtc);
+      final anchor = task.kind == TaskKind.exam ? '开考' : '截止';
       _writeLine(buf, 'BEGIN:VALARM');
-      _writeLine(buf, 'TRIGGER:-PT24H');
+      _writeLine(buf, _alarmTrigger(const Duration(hours: 24) - offset));
       _writeLine(buf, 'ACTION:DISPLAY');
-      _writeLine(buf, 'DESCRIPTION:${_escape('距离截止还有 24 小时：$summary')}');
+      _writeLine(buf, 'DESCRIPTION:${_escape('距离$anchor还有 24 小时：$summary')}');
       _writeLine(buf, 'END:VALARM');
       _writeLine(buf, 'BEGIN:VALARM');
-      _writeLine(buf, 'TRIGGER:-PT2H');
+      _writeLine(buf, _alarmTrigger(const Duration(hours: 2) - offset));
       _writeLine(buf, 'ACTION:DISPLAY');
-      _writeLine(buf, 'DESCRIPTION:${_escape('距离截止还有 2 小时：$summary')}');
+      _writeLine(buf, 'DESCRIPTION:${_escape('距离$anchor还有 2 小时：$summary')}');
       _writeLine(buf, 'END:VALARM');
       _writeLine(buf, 'END:VEVENT');
     }
 
     _writeLine(buf, 'END:VCALENDAR');
     return buf.toString();
+  }
+
+  static String _alarmTrigger(Duration lead) {
+    final minutes = lead.inMinutes.remainder(60);
+    final tail = minutes == 0 ? '' : '${minutes}M';
+    return 'TRIGGER:-PT${lead.inHours}H$tail';
   }
 
   /// 按 RFC 5545 Section 3.1 折叠超过 75 UTF-8 字节的内容行（永不截断多字节 UTF-8 字符）

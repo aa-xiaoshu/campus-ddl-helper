@@ -5,6 +5,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/local_attachment_service.dart';
+import '../pages/exam_week_page.dart';
 import '../pages/webview_launcher_page.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
@@ -164,6 +165,18 @@ class _AgendaPageState extends State<AgendaPage> {
             title: const Text(AppBrand.displayName),
             actions: [
               IconButton(
+                tooltip: '考试周视图',
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => ExamWeekPage(controller: controller),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.event_note_outlined, size: 21),
+              ),
+              IconButton(
                 tooltip: _isSearching ? '关闭搜索' : '搜索待办',
                 onPressed: _toggleSearch,
                 icon: Icon(
@@ -241,13 +254,22 @@ class _AgendaPageState extends State<AgendaPage> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(0, 4, 0, 96),
                     children: [
-                      // 顶部克制摘要条（3 项内联指标，无大块渐变）
+                      // 顶部克制摘要条（3 项内联指标，点击「近期考试」直达考试周视图）
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
                         child: _AgendaSummaryStrip(
                           pendingCount: pendingCount,
                           urgent24hCount: urgent24hCount,
                           examCount: examCount,
+                          onTapExams: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) =>
+                                    ExamWeekPage(controller: controller),
+                              ),
+                            );
+                          },
                         ),
                       ),
 
@@ -363,6 +385,16 @@ class _AgendaPageState extends State<AgendaPage> {
                           child: _InlineNotice(
                             text: controller.lastError!,
                             isError: true,
+                          ),
+                        ),
+                      ],
+                      if (controller.recentDeadlineChanges.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: _DeadlineChangesBanner(
+                            changes: controller.recentDeadlineChanges,
+                            onDismiss: controller.dismissDeadlineChanges,
                           ),
                         ),
                       ],
@@ -505,18 +537,20 @@ class _AgendaSummaryStrip extends StatelessWidget {
     required this.pendingCount,
     required this.urgent24hCount,
     required this.examCount,
+    this.onTapExams,
   });
 
   final int pendingCount;
   final int urgent24hCount;
   final int examCount;
+  final VoidCallback? onTapExams;
 
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
       decoration: BoxDecoration(
-        color: AppPalette.surfaceCard,
+        color: Theme.of(context).cardTheme.color ?? AppPalette.surfaceCard,
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: AppPalette.hairline),
       ),
@@ -544,12 +578,16 @@ class _AgendaSummaryStrip extends StatelessWidget {
             ),
             const VerticalDivider(width: 1, thickness: 1),
             Expanded(
-              child: _StripMetric(
-                label: '近期考试',
-                value: examCount,
-                accent: examCount > 0
-                    ? AppPalette.examViolet
-                    : AppPalette.inkMuted,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: onTapExams,
+                child: _StripMetric(
+                  label: '考试周 ›',
+                  value: examCount,
+                  accent: examCount > 0
+                      ? AppPalette.examViolet
+                      : AppPalette.inkMuted,
+                ),
               ),
             ),
           ],
@@ -1033,6 +1071,91 @@ class _EmptyAgendaState extends StatelessWidget {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _DeadlineChangesBanner extends StatelessWidget {
+  const _DeadlineChangesBanner({
+    required this.changes,
+    required this.onDismiss,
+  });
+
+  final List<DeadlineChangeNotice> changes;
+  final VoidCallback onDismiss;
+
+  String _fmt(DateTime dt) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasEarlier = changes.any((c) => c.isEarlier);
+    final bg = hasEarlier ? AppPalette.urgencyRedSoft : AppPalette.urgencyAmberSoft;
+    final fg = hasEarlier ? AppPalette.urgencyRed : AppPalette.urgencyAmber;
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: fg.withValues(alpha: 0.28)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.notifications_active_outlined, size: 17, color: fg),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '检测到 ${changes.length} 项截止时间变化',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: fg,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '知道了',
+                onPressed: onDismiss,
+                icon: Icon(Icons.close, size: 16, color: fg),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ...changes.take(4).map((c) {
+            final dir = c.isEarlier ? '提前' : '延后';
+            final prefix = (c.courseName != null && c.courseName!.isNotEmpty)
+                ? '${c.courseName} · '
+                : '';
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(
+                '$prefix${c.title}：原 ${_fmt(c.oldDeadline)} → 现 ${_fmt(c.newDeadline)}（$dir ${c.formatDelta()}）',
+                style: const TextStyle(
+                  fontSize: 12.2,
+                  color: AppPalette.inkPrimary,
+                  height: 1.35,
+                ),
+              ),
+            );
+          }),
+          const Text(
+            '若之前导出过 .ics 到系统日历，建议重新导出覆盖核对。',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: AppPalette.inkSecondary,
+            ),
+          ),
+        ],
       ),
     );
   }

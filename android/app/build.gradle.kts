@@ -1,8 +1,34 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val keyProperties = Properties()
+val keyPropertiesFile = rootProject.file("key.properties")
+if (keyPropertiesFile.exists()) {
+    FileInputStream(keyPropertiesFile).use { keyProperties.load(it) }
+}
+
+val releaseStorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    ?: keyProperties.getProperty("storeFile")
+val releaseStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    ?: keyProperties.getProperty("storePassword")
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+    ?: keyProperties.getProperty("keyAlias")
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    ?: keyProperties.getProperty("keyPassword")
+
+val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank() &&
+    file(releaseStorePath).exists()
+
+val requireReleaseSigning = System.getenv("CI_REQUIRE_RELEASE_SIGNING") == "true"
 
 android {
     namespace = "io.github.aaxiaoshu.campus_ddl"
@@ -22,6 +48,17 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     lint {
         checkReleaseBuilds = false
         abortOnError = false
@@ -29,8 +66,17 @@ android {
 
     buildTypes {
         release {
+            if (requireReleaseSigning && !hasReleaseSigning) {
+                throw GradleException(
+                    "正式发版必须配置固定 Release Keystore（ANDROID_KEYSTORE_PATH/PASSWORD/ALIAS），禁止回退到随机 Debug 签名！"
+                )
+            }
             // 开源本地工具关闭 R8 裁剪，避免 Tink/Keystore/ML Kit/小组件反射类在真机上被误删导致闪退
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(

@@ -11,9 +11,20 @@ import '../pages/ai_settings_page.dart';
 import 'app_toast.dart';
 
 class AddTaskSheet extends StatefulWidget {
-  const AddTaskSheet({super.key, required this.controller});
+  const AddTaskSheet({
+    super.key,
+    required this.controller,
+    this.initialTabIndex = 0,
+    this.initialKind = TaskKind.assignment,
+    this.initialSharedText,
+    this.initialSharedImagePath,
+  });
 
   final AppController controller;
+  final int initialTabIndex;
+  final TaskKind initialKind;
+  final String? initialSharedText;
+  final String? initialSharedImagePath;
 
   @override
   State<AddTaskSheet> createState() => _AddTaskSheetState();
@@ -54,7 +65,26 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _kind = widget.initialKind;
+    final safeIdx = widget.initialTabIndex.clamp(0, 2);
+    _tabController = TabController(
+      length: 3,
+      vsync: this,
+      initialIndex: safeIdx,
+    );
+    final sharedText = widget.initialSharedText?.trim();
+    if (sharedText != null && sharedText.isNotEmpty) {
+      _pasteCtrl.text = sharedText;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runLocalTextParse();
+      });
+    }
+    final sharedImg = widget.initialSharedImagePath?.trim();
+    if (sharedImg != null && sharedImg.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runLocalOcrOnPath(sharedImg);
+      });
+    }
   }
 
   @override
@@ -193,64 +223,44 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     try {
       final file = await _imagePicker.pickImage(
         source: source,
-        maxWidth: 2400,
-        imageQuality: 95,
+        maxWidth: 1600,
+        imageQuality: 85,
       );
-      if (file == null) return;
-      _pickedImagePath = file.path;
-
-      final autoUseCloudVision = widget.controller.hasCloudAiKey;
+      if (file == null || !mounted) return;
+      await _runLocalOcrOnPath(file.path);
+    } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _isRunningOcr = true;
-        _ocrBusyLabel = autoUseCloudVision
-            ? '正在调用免费高清视觉模型（GLM-4.6V-Flash）识别图片…'
-            : '正在本地离线识图并还原表格行…';
-        _ocrStatus = null;
-        _ocrError = null;
+        _ocrError = '选图失败：$e';
       });
+    }
+  }
 
-      final res = await _ocrService.recognizeImageFile(file.path);
+  /// 对指定本地图片路径执行 100% 本地离线 OCR（供相册选图与微信/QQ 分享直达共用，绝不自动上传云端）
+  Future<void> _runLocalOcrOnPath(String imagePath) async {
+    _pickedImagePath = imagePath;
+    // 保存 Key 不表示授权上传新选中的图片。
+    setState(() {
+      _isRunningOcr = true;
+      _ocrBusyLabel = '正在本地离线识图并还原表格行…';
+      _ocrRawTextCtrl.clear();
+      _ocrDrafts = [];
+      _ocrStatus = null;
+      _ocrError = null;
+    });
+    try {
+      final res = await _ocrService.recognizeImageFile(imagePath);
       if (!mounted) return;
       final joinedRaw = res.rawRows.join('\n').trim();
       _ocrRawTextCtrl.text = joinedRaw;
 
-      // 若已配置免费视觉 API，选图后自动直出视觉 AI 简体中文结果（并用离线 OCR 文本辅助核对）
-      if (autoUseCloudVision) {
-        final sw = Stopwatch()..start();
-        try {
-          final aiDrafts = await widget.controller.extractWithCloudAiImage(
-            imagePath: file.path,
-            fallbackOcrText: joinedRaw,
-          );
-          if (!mounted) return;
-          final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
-          setState(() {
-            _ocrDrafts =
-                aiDrafts.map((d) => _EditableDraft(draft: d)).toList();
-            _ocrStatus = 'AI 视觉识图完成（${sec}s），共 ${aiDrafts.length} 条';
-            if (aiDrafts.isEmpty) {
-              _ocrError = 'AI 未从图片中识别到有效待办，可检查下方原文或切换推理模型重试。';
-            }
-          });
-          return;
-        } catch (e) {
-          if (!mounted) return;
-          setState(() {
-            _ocrDrafts =
-                res.drafts.map((d) => _EditableDraft(draft: d)).toList();
-            _ocrError = '云端视觉识别失败（已回退到本地离线识图）：$e';
-          });
-          return;
-        }
-      }
-
       setState(() {
         _ocrDrafts = res.drafts.map((d) => _EditableDraft(draft: d)).toList();
-        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「免费 AI 看图」）';
+        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「云端识别」）';
         if (joinedRaw.isEmpty) {
-          _ocrError = '离线 OCR 未识别到文字，建议点下方「免费 AI 看图」直接解析原图。';
+          _ocrError = '离线 OCR 未识别到文字，建议点下方「云端识别」直接解析原图。';
         } else if (_ocrDrafts.isEmpty) {
-          _ocrError = '已识别出原文，可点下方「免费 AI 看图」或微调原文后重解析。';
+          _ocrError = '已识别出原文，可点下方「云端识别」或微调原文后重解析。';
         }
       });
     } catch (e) {
@@ -275,8 +285,31 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       showAppToast(context, '请先从相册选截图或拍照');
       return;
     }
+    final config = widget.controller.cloudAiConfig;
+    final supportsVision =
+        _pickedImagePath != null && config.supportsDirectImage;
+    final host = Uri.tryParse(config.effectiveBaseUrl)?.host ?? '';
+    final payload = supportsVision ? '所选图片及识别文字' : '当前识别文字';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('将内容发给云端模型？'),
+        content: Text('本次将把$payload发送至 ${host.isEmpty ? config.preset.name : host}。'
+            '请先检查姓名、学号和聊天内容。取消后仍可使用本地结果。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('仅发送本次'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || ok != true) return;
     final sw = Stopwatch()..start();
-    final supportsVision = widget.controller.cloudAiConfig.supportsDirectImage;
     setState(() {
       _isRunningOcr = true;
       _ocrBusyLabel = supportsVision
@@ -338,10 +371,10 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     final selected =
         list.where((e) => e.selected).map((e) => e.toDraft()).toList();
     if (selected.isEmpty) return;
-    final count = await widget.controller.importDrafts(selected, source: source);
+    final res = await widget.controller.importDrafts(selected, source: source);
     if (!mounted) return;
     Navigator.pop(context);
-    showAppToast(context, '已添加 $count 条待办到看板');
+    showAppToast(context, res.toToastMessage());
   }
 
   @override
@@ -636,7 +669,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '选择考试表、课表或群聊截图：先快速离线识图，复杂排版还可点下方用免费视觉 AI 直接看原图整理成卡片。',
+          '选图后仅在本机识别。需要云端整理时请点下方按钮，确认后再发送。',
           style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary, height: 1.4),
         ),
         const SizedBox(height: 12),
@@ -705,7 +738,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
               onPressed: _isRunningOcr ? null : _runCloudVisionParse,
               icon: const Icon(Icons.auto_awesome, size: 17),
               label: Text(
-                widget.controller.hasCloudAiKey ? 'AI 看图直识' : '免费 AI 看图',
+                widget.controller.hasCloudAiKey ? '云端识别' : '配置云端识别',
               ),
             ),
             TextButton.icon(

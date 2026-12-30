@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../core/theme.dart';
 import '../data/app_controller.dart';
+import '../services/share_intake_service.dart';
 import 'pages/agenda_page.dart';
 import 'pages/courses_page.dart';
 import 'pages/grades_page.dart';
@@ -20,7 +21,44 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
 
-  void _openAddSheet() {
+  @override
+  void initState() {
+    super.initState();
+    // 监听从微信 / QQ / 钉钉 / 相册系统分享直达的文字或图片
+    ShareIntakeService.listen(_handleIncomingShare);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final initial = await ShareIntakeService.consumeInitialShare();
+      if (initial != null && mounted) {
+        _handleIncomingShare(initial);
+      }
+    });
+  }
+
+  void _handleIncomingShare(IncomingSharePayload payload) {
+    if (!mounted) return;
+    setState(() => _tabIndex = 0);
+    if (payload.type == IncomingShareType.text &&
+        payload.text != null &&
+        payload.text!.isNotEmpty) {
+      _openAddSheet(
+        initialTabIndex: 1,
+        initialSharedText: payload.text,
+      );
+    } else if (payload.type == IncomingShareType.image &&
+        payload.imagePath != null &&
+        payload.imagePath!.isNotEmpty) {
+      _openAddSheet(
+        initialTabIndex: 2,
+        initialSharedImagePath: payload.imagePath,
+      );
+    }
+  }
+
+  void _openAddSheet({
+    int initialTabIndex = 0,
+    String? initialSharedText,
+    String? initialSharedImagePath,
+  }) {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -28,7 +66,12 @@ class _HomeShellState extends State<HomeShell> {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (_) => AddTaskSheet(controller: widget.controller),
+      builder: (_) => AddTaskSheet(
+        controller: widget.controller,
+        initialTabIndex: initialTabIndex,
+        initialSharedText: initialSharedText,
+        initialSharedImagePath: initialSharedImagePath,
+      ),
     );
   }
 

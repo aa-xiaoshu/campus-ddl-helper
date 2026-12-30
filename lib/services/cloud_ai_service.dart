@@ -216,53 +216,67 @@ class CloudAiService {
       throw const CloudAiException('找不到所选图片文件，请重新选择截图。');
     }
     final bytes = await file.readAsBytes();
+    if (bytes.length > 4500 * 1024) {
+      throw const CloudAiException(
+        '所选图片体积超过 4.5MB，超出免费视觉接口限制，请裁剪或换一张常规截图重试。',
+      );
+    }
     final mime = _guessMimeType(imagePath);
     final dataUrl = 'data:$mime;base64,${base64Encode(bytes)}';
 
     final refNow = now ?? DateTime.now();
+    final combinedPrompt =
+        '${AiNoticeExtractor.buildSystemPrompt(refNow)}\n\n'
+        '${AiNoticeExtractor.buildImageUserPrompt(ocrHint: fallbackOcrText)}';
+
     Future<String> callVision(String modelName) {
+      final isThinkingModel = modelName.toLowerCase().contains('thinking');
+      final isGlm46v = modelName.toLowerCase().contains('glm-4.6v');
+      // 智谱多模态官方规范：
+      // 1) 把指令与图片统一放进 user.content，兼容 glm-4v-flash / glm-4.6v-flash / Qwen-VL 等全部模型；
+      // 2) glm-4.6v-flash 默认开启深度思考会耗尽 max_tokens 导致 content 为空，显式关闭 thinking 既快又稳；
+      // 3) glm-4v-flash 最大 max_tokens 为 1024；thinking 模型给足 3072 防思考截断。
+      final payload = <String, Object?>{
+        'model': modelName,
+        'temperature': 0.1,
+        'max_tokens': isThinkingModel ? 3072 : 1024,
+        if (isGlm46v) 'thinking': {'type': 'disabled'},
+        'messages': [
+          {
+            'role': 'user',
+            'content': [
+              {
+                'type': 'image_url',
+                'image_url': {'url': dataUrl},
+              },
+              {
+                'type': 'text',
+                'text': combinedPrompt,
+              },
+            ],
+          },
+        ],
+      };
       return _postChatCompletion(
         baseUrl: baseUrl,
         apiKey: apiKey,
-        body: {
-          'model': modelName,
-          'temperature': 0.1,
-          'max_tokens': 1500,
-          'messages': [
-            {
-              'role': 'system',
-              'content': AiNoticeExtractor.buildSystemPrompt(refNow),
-            },
-            {
-              'role': 'user',
-              'content': [
-                {
-                  'type': 'image_url',
-                  'image_url': {'url': dataUrl},
-                },
-                {
-                  'type': 'text',
-                  'text': AiNoticeExtractor.buildImageUserPrompt(
-                    ocrHint: fallbackOcrText,
-                  ),
-                },
-              ],
-            },
-          ],
-        },
+        body: payload,
+        timeout: Duration(seconds: isThinkingModel ? 65 : 45),
       );
     }
 
     String content;
     try {
       content = await callVision(visionModel);
+      if (content.trim().isEmpty && visionModel == 'glm-4.6v-flash') {
+        content = await callVision('glm-4v-flash');
+      }
     } on CloudAiException catch (e) {
-      // 若账号尚未开通新版 glm-4.6v-flash，自动无感回退到 glm-4v-flash
-      if (visionModel == 'glm-4.6v-flash' &&
-          (e.message.contains('模型') ||
-              e.message.contains('model') ||
-              e.message.contains('400') ||
-              e.message.contains('404'))) {
+      // 若账号/参数暂不兼容新版 glm-4.6v-flash，自动回退到最稳的 glm-4v-flash（401/403 密钥错除外）
+      final isAuthOrRateLimit = e.message.contains('API Key 无效') ||
+          e.message.contains('请求频率受限') ||
+          e.message.contains('网络连接失败');
+      if (visionModel == 'glm-4.6v-flash' && !isAuthOrRateLimit) {
         content = await callVision('glm-4v-flash');
       } else {
         rethrow;
@@ -289,7 +303,7 @@ class CloudAiService {
       apiKey: apiKey,
       body: {
         'model': model,
-        'temperature': 0,
+        'temperature': 0.1,
         'max_tokens': 16,
         'messages': [
           {'role': 'user', 'content': '只回复OK'},
@@ -320,6 +334,7 @@ class CloudAiService {
     required String baseUrl,
     required String apiKey,
     required Map<String, Object?> body,
+    Duration timeout = const Duration(seconds: 45),
   }) async {
     final normalizedBase = baseUrl.endsWith('/')
         ? baseUrl.substring(0, baseUrl.length - 1)
@@ -337,7 +352,7 @@ class CloudAiService {
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer ${apiKey.trim()}');
       req.add(utf8.encode(jsonEncode(body)));
 
-      final resp = await req.close().timeout(const Duration(seconds: 35));
+      final resp = await req.close().timeout(timeout);
       final bytes = await resp.fold<List<int>>(
         <int>[],
         (acc, chunk) => acc..addAll(chunk),
@@ -347,12 +362,12 @@ class CloudAiService {
       if (resp.statusCode < 200 || resp.statusCode >= 300) {
         final errMsg = _extractApiErrorMessage(rawText) ?? 'HTTP ${resp.statusCode}';
         if (resp.statusCode == 401 || resp.statusCode == 403) {
-          throw CloudAiException('API Key 无效或无权限（$errMsg），请核对密钥后重试。');
+          throw CloudAiException('API Key 无效或无权限（HTTP ${resp.statusCode}: $errMsg），请核对密钥后重试。');
         }
         if (resp.statusCode == 429) {
-          throw CloudAiException('请求频率受限或免费额度暂满（$errMsg），请稍后再试。');
+          throw CloudAiException('请求频率受限或免费额度暂满（HTTP 429: $errMsg），请稍后再试。');
         }
-        throw CloudAiException('模型接口返回异常：$errMsg');
+        throw CloudAiException('模型接口返回异常（HTTP ${resp.statusCode}: $errMsg）');
       }
 
       final decoded = jsonDecode(rawText);
@@ -365,12 +380,18 @@ class CloudAiService {
       }
       final message = (choices.first as Map)['message'];
       final content = message is Map ? message['content'] : null;
-      if (content is String) return content;
+      if (content is String && content.trim().isNotEmpty) return content;
       if (content is List) {
-        return content
+        final joined = content
             .whereType<Map>()
             .map((e) => e['text']?.toString() ?? '')
             .join('\n');
+        if (joined.trim().isNotEmpty) return joined;
+      }
+      // 兼容推理模型把全部输出写在 reasoning_content 的极端情况
+      final reasoning = message is Map ? message['reasoning_content'] : null;
+      if (reasoning is String && reasoning.trim().isNotEmpty) {
+        return reasoning;
       }
       return '';
     } on CloudAiException {
@@ -389,8 +410,12 @@ class CloudAiService {
       final decoded = jsonDecode(raw);
       if (decoded is Map) {
         final err = decoded['error'];
-        if (err is Map && err['message'] != null) {
-          return err['message'].toString();
+        if (err is Map) {
+          final code = err['code']?.toString();
+          final msg = err['message']?.toString();
+          if (msg != null && msg.isNotEmpty) {
+            return (code != null && code.isNotEmpty) ? '[$code] $msg' : msg;
+          }
         }
         if (decoded['message'] != null) {
           return decoded['message'].toString();

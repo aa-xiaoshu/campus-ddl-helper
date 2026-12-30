@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../adapters/yuketang/yuketang_adapter.dart';
@@ -5,10 +7,14 @@ import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
 import '../../core/brand.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../../services/local_attachment_service.dart';
 import '../widgets/app_toast.dart';
 import 'ai_settings_page.dart';
+import 'appearance_settings_page.dart';
 import 'chaoxing_login_page.dart';
+import 'exam_week_page.dart';
 import 'qr_scanner_page.dart';
+import 'reminder_settings_page.dart';
 import 'yuketang_login_page.dart';
 import 'zhihuishu_portal_page.dart';
 
@@ -71,6 +77,26 @@ class ToolsPage extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
+                      leading: const Icon(Icons.event_note_outlined,
+                          color: AppPalette.examViolet),
+                      title: const Text('考试周视图',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                        '倒计时、考场座位、冲突检测、每科复习进度与资料（当前 ${controller.visibleExamTasks.where((e) => !e.status.isDone).length} 场待考）',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                ExamWeekPage(controller: controller),
+                          ),
+                        );
+                      },
+                    ),
+                    const Divider(),
+                    ListTile(
                       leading: const Icon(Icons.qr_code_scanner,
                           color: AppPalette.cobaltBrand),
                       title: const Text('课堂扫码直达',
@@ -84,6 +110,24 @@ class ToolsPage extends StatelessWidget {
                           context,
                           MaterialPageRoute<void>(
                             builder: (_) => const QrScannerPage(),
+                          ),
+                        );
+                      },
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.notifications_active_outlined,
+                          color: AppPalette.urgencyAmber),
+                      title: const Text('本地定时提醒与自检',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text(controller.reminderSummary),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                ReminderSettingsPage(controller: controller),
                           ),
                         );
                       },
@@ -123,6 +167,36 @@ class ToolsPage extends StatelessWidget {
                           ),
                         );
                       },
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.palette_outlined,
+                          color: AppPalette.calmTeal),
+                      title: const Text('外观与背景设置',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: Text(controller.appearanceSummary),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                AppearanceSettingsPage(controller: controller),
+                          ),
+                        );
+                      },
+                    ),
+                    const Divider(),
+                    ListTile(
+                      leading: const Icon(Icons.backup_outlined,
+                          color: AppPalette.cobaltBrand),
+                      title: const Text('本地数据备份与恢复',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: const Text(
+                        '导出/恢复手填待办、课程设置与成绩 JSON（不含 Cookie、Key 等隐私）',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _showBackupSheet(context),
                     ),
                   ],
                 ),
@@ -413,7 +487,7 @@ class ToolsPage extends StatelessWidget {
           '1. 数据仅存本机：本应用无任何云端服务器，所有课程、待办、成绩和登录态均保存在你的手机本地，登录凭证经系统加密存储。\n\n'
           '2. 不保存账号密码：各平台均通过官方网页完成登录，本应用不记录账号密码，也不自动读取系统剪贴板。\n\n'
           '3. 仅只读同步：所有同步均为低频只读查询，遇限流自动暂停；交作业、课堂签到等操作均跳转对应官方应用或官方网页由你本人完成。\n\n'
-          '4. 识图与 AI 整理：默认使用手机本地离线 OCR 与规则解析；若启用可选的官方 API Key，密钥仅存本机加密区并直连官方接口，不经过作者服务器。',
+          '4. 识图与 AI 整理：选图默认仅在本机离线 OCR 与规则解析，绝不自动上传图片；只有你手动点击「云端识别」并在每次弹窗确认目标域名与内容后，才会直连对应官方接口，不经过作者服务器。',
           style: TextStyle(fontSize: 13.5, height: 1.5),
         ),
         actions: [
@@ -422,6 +496,80 @@ class ToolsPage extends StatelessWidget {
             child: const Text('知道了'),
           ),
         ],
+      ),
+    );
+  }
+
+  void _showBackupSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '本地数据备份与恢复',
+                style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                '用于换机或迁移前保留全部手填待办、课程追踪开关、置顶/隐藏状态和成绩缓存。备份文件为纯 JSON，严格排除 Cookie、API Key 与临时授权链接。',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: AppPalette.inkSecondary,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton.icon(
+                onPressed: () async {
+                  Navigator.pop(sheetCtx);
+                  try {
+                    final count = await controller.exportAndShareBackup();
+                    if (!context.mounted) return;
+                    showAppToast(context, '已生成备份文件（含 $count 条待办）');
+                  } catch (e) {
+                    if (!context.mounted) return;
+                    showAppToast(context, '导出备份失败：$e');
+                  }
+                },
+                icon: const Icon(Icons.upload_file_outlined, size: 18),
+                label: const Text('导出 JSON 备份文件'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  Navigator.pop(sheetCtx);
+                  try {
+                    final picked =
+                        await LocalAttachmentService.pickAttachment();
+                    if (picked == null) return;
+                    final raw = await File(picked.path).readAsString();
+                    final summary =
+                        await controller.restoreFromBackupJson(raw);
+                    await LocalAttachmentService.deleteAttachmentFileIfPrivate(
+                      picked.path,
+                    );
+                    if (!context.mounted) return;
+                    showAppToast(
+                      context,
+                      '恢复完成：新增 ${summary.tasksRestored} 条待办'
+                      '（跳过 ${summary.skippedDuplicates} 条已有）',
+                    );
+                  } catch (e) {
+                    if (!context.mounted) return;
+                    showAppToast(context, '恢复备份失败：$e');
+                  }
+                },
+                icon: const Icon(Icons.download_for_offline_outlined, size: 18),
+                label: const Text('从 JSON 备份文件合并恢复'),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

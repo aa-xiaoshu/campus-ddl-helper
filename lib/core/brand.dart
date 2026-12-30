@@ -4,7 +4,7 @@ class AppBrand {
 
   static const String displayName = '高校 DDL 助手';
   static const String codename = 'CampusDDLHelper';
-  static const String version = '0.1.6';
+  static const String version = '0.1.7';
   static const String tagline = '作业 DDL、考试安排、课程进度与批阅一站汇总';
   static const String repoUrl =
       'https://github.com/aa-xiaoshu/campus-ddl-helper';

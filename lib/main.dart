@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import 'core/brand.dart';
@@ -20,11 +22,47 @@ class CampusDdlApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: AppBrand.displayName,
-      debugShowCheckedModeBanner: false,
-      theme: buildAppTheme(),
-      home: HomeShell(controller: controller),
+    return AnimatedBuilder(
+      animation: controller,
+      builder: (context, _) {
+        final appearance = controller.appearanceConfig;
+        final bgPath = appearance.backgroundImagePath;
+        final bgFile = (bgPath != null && bgPath.isNotEmpty) ? File(bgPath) : null;
+        final hasExistingBg = bgFile != null && bgFile.existsSync();
+
+        return MaterialApp(
+          title: AppBrand.displayName,
+          debugShowCheckedModeBanner: false,
+          theme: buildAppTheme(
+            appearance: hasExistingBg
+                ? appearance
+                : appearance.copyWith(clearBackgroundImage: true),
+          ),
+          builder: (context, child) {
+            if (!hasExistingBg) {
+              return child ?? const SizedBox.shrink();
+            }
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                ColoredBox(color: appearance.preset.color),
+                Image.file(
+                  bgFile,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) =>
+                      ColoredBox(color: appearance.preset.color),
+                ),
+                ColoredBox(
+                  color: Colors.white
+                      .withValues(alpha: appearance.overlayOpacity),
+                ),
+                if (child != null) child,
+              ],
+            );
+          },
+          home: HomeShell(controller: controller),
+        );
+      },
     );
   }
 }

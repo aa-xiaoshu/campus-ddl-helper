@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'models/appearance_config.dart';
+
 /// 克制的学术看板配色体系：冷白纸感底色 + 1px 细线卡片 + 仅在紧急 DDL 处使用高亮警示色。
 class AppPalette {
   AppPalette._();
@@ -71,7 +73,20 @@ class AppPalette {
   }
 }
 
-ThemeData buildAppTheme() {
+ThemeData buildAppTheme({
+  AppearanceConfig appearance = const AppearanceConfig(),
+}) {
+  final hasBg = appearance.hasBackgroundImage;
+  final cardAlpha = hasBg ? appearance.cardOpacity : 1.0;
+  final barAlpha = hasBg ? appearance.cardOpacity.clamp(0.75, 0.96) : 1.0;
+  final cardColor = AppPalette.surfaceCard.withValues(alpha: cardAlpha);
+  final barColor = hasBg
+      ? AppPalette.surfaceCard.withValues(alpha: barAlpha)
+      : appearance.preset.color;
+  final navColor = hasBg
+      ? AppPalette.surfaceCard.withValues(alpha: barAlpha)
+      : AppPalette.surfaceCard;
+
   final colorScheme = ColorScheme.fromSeed(
     seedColor: AppPalette.cobaltBrand,
     brightness: Brightness.light,
@@ -83,15 +98,15 @@ ThemeData buildAppTheme() {
   return ThemeData(
     useMaterial3: true,
     colorScheme: colorScheme,
-    scaffoldBackgroundColor: AppPalette.paperCanvas,
-    appBarTheme: const AppBarTheme(
-      backgroundColor: AppPalette.paperCanvas,
+    scaffoldBackgroundColor: hasBg ? Colors.transparent : appearance.preset.color,
+    appBarTheme: AppBarTheme(
+      backgroundColor: barColor,
       foregroundColor: AppPalette.inkPrimary,
       elevation: 0,
       scrolledUnderElevation: 0.5,
       surfaceTintColor: Colors.transparent,
       titleSpacing: 16,
-      titleTextStyle: TextStyle(
+      titleTextStyle: const TextStyle(
         color: AppPalette.inkPrimary,
         fontSize: 19,
         fontWeight: FontWeight.w700,
@@ -99,7 +114,7 @@ ThemeData buildAppTheme() {
       ),
     ),
     cardTheme: CardThemeData(
-      color: AppPalette.surfaceCard,
+      color: cardColor,
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
@@ -108,7 +123,7 @@ ThemeData buildAppTheme() {
       ),
     ),
     navigationBarTheme: NavigationBarThemeData(
-      backgroundColor: AppPalette.surfaceCard,
+      backgroundColor: navColor,
       indicatorColor: AppPalette.cobaltSoft,
       elevation: 0,
       height: 64,
@@ -122,7 +137,7 @@ ThemeData buildAppTheme() {
       }),
     ),
     chipTheme: ChipThemeData(
-      backgroundColor: AppPalette.surfaceCard,
+      backgroundColor: cardColor,
       selectedColor: AppPalette.cobaltSoft,
       checkmarkColor: AppPalette.cobaltBrand,
       side: const BorderSide(color: AppPalette.hairline),

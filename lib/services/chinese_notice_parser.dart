@@ -285,6 +285,28 @@ class ChineseNoticeParser {
 
   /// 提取日期与时间，支持绝对日期（含点分日期）、中文月日、今天/明天/后天、本周X/下周X及中文口语时间
   static DateTime? extractDateTime(String text, DateTime now) {
+    // 只在同一行内优先处理明确的改期，避免将旧日期和新时刻拼在一起。
+    final changes = RegExp(
+      r'(?:^|[，,。；;\s]|现|已)(?:延期至|延至|改为|调整至|推迟到|延长至)\s*[:：]?\s*',
+    ).allMatches(text);
+    if (changes.isNotEmpty) {
+      final replacement = text.substring(changes.last.end);
+      final revised = _extractSingleDateTime(replacement, now);
+      if (revised != null) return revised;
+    }
+    // “今天 18:00 发布，明天 21:00 截止”只取截止段。
+    final parts = text.split(RegExp(r'[，,；;。]'));
+    if (parts.length > 1 && parts.any((p) => p.contains('发布'))) {
+      final targets = parts.where((p) => p.contains('截止') && !p.contains('发布'));
+      if (targets.length == 1) {
+        final due = _extractSingleDateTime(targets.single, now);
+        if (due != null) return due;
+      }
+    }
+    return _extractSingleDateTime(text, now);
+  }
+
+  static DateTime? _extractSingleDateTime(String text, DateTime now) {
     final parsedClock = _extractClockTime(text);
     final hour = parsedClock?.$1;
     final minute = parsedClock?.$2;
@@ -313,9 +335,7 @@ class ChineseNoticeParser {
       final y = int.parse(ymd.group(1)!);
       final m = int.parse(ymd.group(2)!);
       final d = int.parse(ymd.group(3)!);
-      if (_isValidMonthDay(m, d)) {
-        return DateTime(y, m, d, defaultHour, defaultMinute);
-      }
+      return _checkedDate(y, m, d, defaultHour, defaultMinute);
     }
 
     // 2. MM月DD日（支持后跟 (周五) / （星期五））或 MM-DD / MM/DD / M.D
@@ -323,9 +343,7 @@ class ChineseNoticeParser {
     if (mdCn != null) {
       final m = int.parse(mdCn.group(1)!);
       final d = int.parse(mdCn.group(2)!);
-      if (_isValidMonthDay(m, d)) {
-        return _resolveMonthDay(now, m, d, defaultHour, defaultMinute);
-      }
+      return _resolveMonthDay(now, m, d, defaultHour, defaultMinute);
     }
 
     final mdSlash =
@@ -407,6 +425,16 @@ class ChineseNoticeParser {
           return (23, 59);
         }
         if (rawH >= 0 && rawH <= 23 && rawM >= 0 && rawM <= 59) {
+          final period = RegExp(
+            r'(凌晨|下午|午后|晚上|今晚|明晚|后晚|夜里|半夜|午夜|(?<!最)晚)\s*$',
+          ).firstMatch(text.substring(0, hhmm.start))?.group(1);
+          if (period == '凌晨') return (rawH == 12 ? 0 : rawH, rawM);
+          if (period != null) {
+            if (rawH >= 1 && rawH < 12) return (rawH + 12, rawM);
+            if (rawH == 12 && period != '下午' && period != '午后') {
+              return rawM == 0 ? (23, 59) : (0, rawM);
+            }
+          }
           return (rawH, rawM);
         }
       }
@@ -537,7 +565,14 @@ class ChineseNoticeParser {
     return month >= 1 && month <= 12 && day >= 1 && day <= 31;
   }
 
-  static DateTime _resolveMonthDay(
+  // Dart 的 DateTime 会把 2 月 30 日进位到 3 月，宁可留给用户补填。
+  static DateTime? _checkedDate(int y, int m, int d, int h, int min) {
+    if (!_isValidMonthDay(m, d)) return null;
+    final date = DateTime(y, m, d, h, min);
+    return date.month == m && date.day == d ? date : null;
+  }
+
+  static DateTime? _resolveMonthDay(
     DateTime now,
     int month,
     int day,
@@ -548,7 +583,7 @@ class ChineseNoticeParser {
     if (now.month >= 11 && month <= 2) {
       year += 1;
     }
-    return DateTime(year, month, day, hour, minute);
+    return _checkedDate(year, month, day, hour, minute);
   }
 
   static int _weekdayFromCn(String ch) {

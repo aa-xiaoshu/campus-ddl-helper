@@ -102,7 +102,7 @@ class TaskCard extends StatelessWidget {
     final sourceLabel = _sourcePillLabel();
 
     return Material(
-      color: AppPalette.surfaceCard,
+      color: Theme.of(context).cardTheme.color ?? AppPalette.surfaceCard,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(

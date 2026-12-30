@@ -56,8 +56,14 @@ void main() {
     expect(ics, contains(r'SUMMARY:[DDL] 计算机网络 - 实验报告\,第一讲'));
     expect(ics, contains('SUMMARY:[考试] 数学分析期末'));
     expect(ics, contains('LOCATION:江安一教A座302'));
+    // 考试事件 DTSTART=开考时间，提前 24h / 2h 对应 -PT24H / -PT2H
     expect(ics, contains('TRIGGER:-PT24H'));
     expect(ics, contains('TRIGGER:-PT2H'));
+    expect(ics, contains('距离开考还有 24 小时'));
+    // 作业事件 DTSTART=截止前 30 分钟，按截止点扣减后为 -PT23H30M / -PT1H30M
+    expect(ics, contains('TRIGGER:-PT23H30M'));
+    expect(ics, contains('TRIGGER:-PT1H30M'));
+    expect(ics, contains('距离截止还有 24 小时'));
     expect(ics, isNot(contains('隐藏条目')));
     expect(ics, isNot(contains('已完成条目')));
   });
