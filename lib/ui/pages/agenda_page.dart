@@ -6,6 +6,7 @@ import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/local_attachment_service.dart';
 import '../pages/exam_week_page.dart';
+import '../pages/feature_guide_page.dart';
 import '../pages/webview_launcher_page.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
@@ -70,9 +71,14 @@ enum _PlatformFilter {
 }
 
 class AgendaPage extends StatefulWidget {
-  const AgendaPage({super.key, required this.controller});
+  const AgendaPage({
+    super.key,
+    required this.controller,
+    this.onOpenExamWeek,
+  });
 
   final AppController controller;
+  final VoidCallback? onOpenExamWeek;
 
   @override
   State<AgendaPage> createState() => _AgendaPageState();
@@ -167,12 +173,17 @@ class _AgendaPageState extends State<AgendaPage> {
               IconButton(
                 tooltip: '考试周视图',
                 onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => ExamWeekPage(controller: controller),
-                    ),
-                  );
+                  final onOpen = widget.onOpenExamWeek;
+                  if (onOpen != null) {
+                    onOpen();
+                  } else {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => ExamWeekPage(controller: controller),
+                      ),
+                    );
+                  }
                 },
                 icon: const Icon(Icons.event_note_outlined, size: 21),
               ),
@@ -262,16 +273,82 @@ class _AgendaPageState extends State<AgendaPage> {
                           urgent24hCount: urgent24hCount,
                           examCount: examCount,
                           onTapExams: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute<void>(
-                                builder: (_) =>
-                                    ExamWeekPage(controller: controller),
-                              ),
-                            );
+                            final onOpen = widget.onOpenExamWeek;
+                            if (onOpen != null) {
+                              onOpen();
+                            } else {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      ExamWeekPage(controller: controller),
+                                ),
+                              );
+                            }
                           },
                         ),
                       ),
+
+                      if (controller.showQuickGuideBanner)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                          child: Material(
+                            color: AppPalette.cobaltSoft,
+                            borderRadius: BorderRadius.circular(12),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => const FeatureGuidePage(),
+                                  ),
+                                );
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                                child: Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.lightbulb_outline_rounded,
+                                      size: 18,
+                                      color: AppPalette.cobaltBrand,
+                                    ),
+                                    const SizedBox(width: 8),
+                                    const Expanded(
+                                      child: Text(
+                                        '30 秒指南：微信/QQ 划词、导图与 PDF/Word 怎么直达',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppPalette.cobaltBrand,
+                                        ),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: '不再显示提示',
+                                      visualDensity: VisualDensity.compact,
+                                      padding: EdgeInsets.zero,
+                                      constraints: const BoxConstraints(
+                                        minWidth: 32,
+                                        minHeight: 32,
+                                      ),
+                                      icon: const Icon(
+                                        Icons.close,
+                                        size: 16,
+                                        color: AppPalette.cobaltBrand,
+                                      ),
+                                      onPressed:
+                                          controller.dismissQuickGuideBanner,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
 
                       // 分类级独立显示开关条（全宽滚动 + 16px 内边距，首枚「作业」永不裁切）
                       SingleChildScrollView(

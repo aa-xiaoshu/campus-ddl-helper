@@ -82,7 +82,7 @@ jobs:
             echo "::error::检测到正式包仍使用了 Android Debug 证书，已中止发布！"
             exit 1
           fi
-          ACTUAL_SHA256=$(echo "$OUT" | grep -i "Signer #1 certificate SHA-256 digest:" | awk '{print tolower($NF)}')
+          ACTUAL_SHA256=$(echo "$OUT" | grep -i "certificate SHA-256 digest:" | head -n 1 | awk '{print tolower($NF)}')
           echo "SIGNER_SHA256=$ACTUAL_SHA256"
           if [ -n "$ANDROID_EXPECTED_CERT_SHA256" ]; then
             EXPECTED=$(echo "$ANDROID_EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')

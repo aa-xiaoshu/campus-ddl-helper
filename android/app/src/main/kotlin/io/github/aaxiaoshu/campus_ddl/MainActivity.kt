@@ -29,6 +29,20 @@ class MainActivity : FlutterActivity() {
     private val pickFileRequestCode = 9412
     private val notificationPermRequestCode = 9413
 
+    private val allowedImageExtensions = setOf(
+        "jpg",
+        "jpeg",
+        "png",
+        "webp",
+        "gif",
+        "bmp",
+        "heic",
+        "heif",
+    )
+
+    private val documentExtensions = setOf("pdf", "docx", "doc")
+    private val maxSharedDocumentBytes = 50L * 1024 * 1024
+
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingPermResult: MethodChannel.Result? = null
     private var shareChannel: MethodChannel? = null
@@ -36,18 +50,27 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        extractSharePayload(intent)?.let { pendingInitialShare = it }
+        if (savedInstanceState == null && !isLaunchedFromHistory(intent)) {
+            extractSharePayload(intent)?.let { pendingInitialShare = it }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (isLaunchedFromHistory(intent)) return
         val payload = extractSharePayload(intent) ?: return
-        if (shareChannel != null) {
-            shareChannel?.invokeMethod("onShareReceived", payload)
+        val channel = shareChannel
+        if (channel != null) {
+            channel.invokeMethod("onShareReceived", payload)
         } else {
             pendingInitialShare = payload
         }
+    }
+
+    private fun isLaunchedFromHistory(intent: Intent?): Boolean {
+        val flags = intent?.flags ?: return false
+        return (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -99,6 +122,33 @@ class MainActivity : FlutterActivity() {
                             return@setMethodCallHandler
                         }
                         openLocalAttachment(path, result)
+                    }
+                    "extractDocxXml" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("INVALID_PATH", "文件路径为空", null)
+                            return@setMethodCallHandler
+                        }
+                        runInBackground(result) {
+                            DocumentExtractor.readDocxDocumentXml(File(path))
+                        }
+                    }
+                    "renderPdfPages" -> {
+                        val path = call.argument<String>("path")
+                        if (path.isNullOrBlank()) {
+                            result.error("INVALID_PATH", "文件路径为空", null)
+                            return@setMethodCallHandler
+                        }
+                        val maxPages = call.argument<Int>("maxPages") ?: 3
+                        val targetWidth = call.argument<Int>("targetWidth") ?: 1600
+                        runInBackground(result) {
+                            DocumentExtractor.renderPdfPages(
+                                File(path),
+                                File(cacheDir, "pdf_pages"),
+                                maxPages,
+                                targetWidth,
+                            )
+                        }
                     }
                     else -> result.notImplemented()
                 }
@@ -159,54 +209,394 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun extractSharePayload(intent: Intent?): Map<String, String>? {
-        if (intent == null || intent.action != Intent.ACTION_SEND) return null
-        val type = intent.type ?: return null
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_PROCESS_TEXT -> extractProcessTextPayload(intent)
+            Intent.ACTION_SEND -> extractSingleSendPayload(intent)
+            Intent.ACTION_SEND_MULTIPLE -> extractMultipleSendPayload(intent)
+            Intent.ACTION_VIEW -> extractViewImagePayload(intent)
+            else -> null
+        }
+    }
 
-        if (type.startsWith("text/")) {
-            val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
-            val combined = when {
-                subject.isNotEmpty() && text.isNotEmpty() && !text.contains(subject) -> "$subject\n$text"
-                text.isNotEmpty() -> text
-                else -> subject
+    private fun extractProcessTextPayload(intent: Intent): Map<String, String>? {
+        val selected = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+        val readOnlyFallback = if (selected.isEmpty()) {
+            try {
+                @Suppress("DEPRECATION")
+                (intent.extras?.get(Intent.EXTRA_PROCESS_TEXT_READONLY) as? CharSequence)
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+            } catch (_: Exception) {
+                ""
             }
-            if (combined.isEmpty()) return null
-            return mapOf("type" to "text", "text" to combined)
+        } else {
+            ""
+        }
+        val extraTextFallback = if (selected.isEmpty() && readOnlyFallback.isEmpty()) {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val clipFallback = if (selected.isEmpty() && readOnlyFallback.isEmpty() && extraTextFallback.isEmpty()) {
+            extractTextFromClipData(intent)
+        } else {
+            ""
+        }
+        val text = when {
+            selected.isNotEmpty() -> selected
+            readOnlyFallback.isNotEmpty() -> readOnlyFallback
+            extraTextFallback.isNotEmpty() -> extraTextFallback
+            else -> clipFallback
+        }
+        if (text.isEmpty()) return null
+        return mapOf(
+            "type" to "text",
+            "text" to text,
+            "source" to "process_text",
+        )
+    }
+
+    private fun extractSingleSendPayload(intent: Intent): Map<String, String>? {
+        val intentType = intent.type?.lowercase().orEmpty()
+
+        val streamUri = getParcelableUriExtra(intent, Intent.EXTRA_STREAM)
+            ?: extractUrisFromClipData(intent).firstOrNull()
+        if (streamUri != null) {
+            buildDocumentPayload(streamUri, intentType, "send")?.let { return it }
+        }
+        if (streamUri != null && (intentType.startsWith("image/") || isLikelyImageUri(streamUri, intentType))) {
+            val copied = copySharedImageToInbox(streamUri, intentType)
+            if (copied != null) {
+                return mapOf(
+                    "type" to "image",
+                    "path" to copied.absolutePath,
+                    "source" to "send",
+                )
+            }
         }
 
-        if (type.startsWith("image/")) {
-            @Suppress("DEPRECATION")
-            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
-            }
-            if (uri == null) return null
-            val copied = copySharedImageToCache(uri, type) ?: return null
-            return mapOf("type" to "image", "path" to copied.absolutePath)
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
+        val clipText = if (text.isEmpty()) extractTextFromClipData(intent) else ""
+        val body = text.ifEmpty { clipText }
+        val combined = when {
+            subject.isNotEmpty() && body.isNotEmpty() && !body.contains(subject) -> "$subject\n$body"
+            body.isNotEmpty() -> body
+            else -> subject
+        }
+        if (combined.isNotEmpty()) {
+            return mapOf(
+                "type" to "text",
+                "text" to combined,
+                "source" to "send",
+            )
         }
 
         return null
     }
 
-    private fun copySharedImageToCache(uri: Uri, mimeType: String): File? {
-        return try {
-            val dir = File(cacheDir, "shared_intake")
-            if (!dir.exists()) dir.mkdirs()
-            val ext = when {
-                mimeType.contains("png") -> ".png"
-                mimeType.contains("webp") -> ".webp"
-                else -> ".jpg"
+    private fun extractMultipleSendPayload(intent: Intent): Map<String, String>? {
+        val intentType = intent.type?.lowercase().orEmpty()
+        val uris = linkedSetOf<Uri>()
+        getParcelableUriListExtra(intent, Intent.EXTRA_STREAM)?.forEach { uri ->
+            uris.add(uri)
+        }
+        extractUrisFromClipData(intent).forEach { uris.add(it) }
+
+        for (uri in uris) {
+            buildDocumentPayload(uri, intentType, "send_multiple")?.let { return it }
+            if (intentType.startsWith("image/") || isLikelyImageUri(uri, intentType)) {
+                val copied = copySharedImageToInbox(uri, intentType)
+                if (copied != null) {
+                    return mapOf(
+                        "type" to "image",
+                        "path" to copied.absolutePath,
+                        "source" to "send_multiple",
+                    )
+                }
             }
+        }
+
+        val textParts = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+            .orEmpty()
+        if (textParts.isNotEmpty()) {
+            return mapOf(
+                "type" to "text",
+                "text" to textParts.joinToString("\n"),
+                "source" to "send_multiple",
+            )
+        }
+        return null
+    }
+
+    private fun extractViewImagePayload(intent: Intent): Map<String, String>? {
+        val intentType = intent.type?.lowercase().orEmpty()
+        val uri = intent.data ?: extractUrisFromClipData(intent).firstOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "content" && scheme != "file") return null
+        buildDocumentPayload(uri, intentType, "view")?.let { return it }
+        if (!intentType.startsWith("image/") && !isLikelyImageUri(uri, intentType)) return null
+
+        val copied = copySharedImageToInbox(uri, intentType) ?: return null
+        return mapOf(
+            "type" to "image",
+            "path" to copied.absolutePath,
+            "source" to "view",
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriExtra(intent: Intent, key: String): Uri? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(key, Uri::class.java)
+            } else {
+                intent.getParcelableExtra<Uri>(key)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getParcelableUriListExtra(intent: Intent, key: String): List<Uri>? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(key, Uri::class.java)
+            } else {
+                intent.getParcelableArrayListExtra<Uri>(key)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun extractUrisFromClipData(intent: Intent): List<Uri> {
+        val clip = intent.clipData ?: return emptyList()
+        val result = mutableListOf<Uri>()
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { result.add(it) }
+        }
+        return result
+    }
+
+    private fun extractTextFromClipData(intent: Intent): String {
+        val clip = intent.clipData ?: return ""
+        val parts = mutableListOf<String>()
+        for (i in 0 until clip.itemCount) {
+            val item = clip.getItemAt(i) ?: continue
+            val text = item.text?.toString()?.trim().orEmpty()
+            if (text.isNotEmpty()) parts.add(text)
+        }
+        return parts.joinToString("\n")
+    }
+
+    private fun resolveImageMimeType(uri: Uri, fallbackMimeType: String?): String {
+        val resolverType = try {
+            contentResolver.getType(uri)?.lowercase()?.trim()
+        } catch (_: Exception) {
+            null
+        }
+        if (!resolverType.isNullOrEmpty() && resolverType != "image/*" && resolverType != "*/*") {
+            return resolverType
+        }
+        val fallback = fallbackMimeType?.lowercase()?.trim().orEmpty()
+        if (fallback.isNotEmpty() && fallback != "image/*" && fallback != "*/*") {
+            return fallback
+        }
+        return resolverType ?: fallback
+    }
+
+    private fun isLikelyImageUri(uri: Uri, intentType: String?): Boolean {
+        val mime = resolveImageMimeType(uri, intentType)
+        if (mime.startsWith("image/")) return true
+        val ext = extractSafeImageExtensionFromName(resolveDisplayName(uri))
+            ?: extractSafeImageExtensionFromName(uri.lastPathSegment.orEmpty())
+        return ext != null
+    }
+
+    private fun resolveImageExtension(uri: Uri, mimeType: String): String {
+        val lower = mimeType.lowercase()
+        return when {
+            lower.contains("png") -> ".png"
+            lower.contains("webp") -> ".webp"
+            lower.contains("gif") -> ".gif"
+            lower.contains("heic") -> ".heic"
+            lower.contains("heif") -> ".heif"
+            lower.contains("bmp") -> ".bmp"
+            lower.contains("jpeg") || lower.contains("jpg") -> ".jpg"
+            else -> {
+                val fromMime = MimeTypeMap.getSingleton()
+                    .getExtensionFromMimeType(lower)
+                    ?.lowercase()
+                    ?.let { if (it == "jpeg") "jpg" else it }
+                if (!fromMime.isNullOrBlank() && fromMime in allowedImageExtensions) {
+                    ".$fromMime"
+                } else {
+                    extractSafeImageExtensionFromName(resolveDisplayName(uri))
+                        ?: extractSafeImageExtensionFromName(uri.lastPathSegment.orEmpty())
+                        ?: ".jpg"
+                }
+            }
+        }
+    }
+
+    private fun extractSafeImageExtensionFromName(name: String): String? {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        if (ext.isEmpty()) return null
+        return when (ext) {
+            "jpeg" -> ".jpg"
+            in allowedImageExtensions -> ".$ext"
+            else -> null
+        }
+    }
+
+    private fun copySharedImageToInbox(uri: Uri, fallbackMimeType: String?): File? {
+        return try {
+            val dir = File(cacheDir, "shared_inbox")
+            if (!dir.exists()) dir.mkdirs()
+            pruneSharedInbox(dir)
+
+            val resolvedMime = resolveImageMimeType(uri, fallbackMimeType)
+            val ext = resolveImageExtension(uri, resolvedMime)
             val dest = File(dir, "share_${System.currentTimeMillis()}$ext")
-            contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(dest).use { output ->
-                    input.copyTo(output)
+
+            val inputStream = try {
+                contentResolver.openInputStream(uri)
+            } catch (_: Exception) {
+                if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                    File(uri.path!!).takeIf { it.exists() && it.canRead() }?.inputStream()
+                } else {
+                    null
                 }
             } ?: return null
+
+            var copiedBytes = 0L
+            inputStream.use { input ->
+                FileOutputStream(dest).use { output ->
+                    copiedBytes = input.copyTo(output)
+                }
+            }
+            if (copiedBytes <= 0L) {
+                dest.delete()
+                return null
+            }
             dest
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun runInBackground(result: MethodChannel.Result, block: () -> Any?) {
+        Thread {
+            try {
+                val value = block()
+                runOnUiThread { result.success(value) }
+            } catch (e: DocumentExtractException) {
+                runOnUiThread { result.error(e.code, e.message, null) }
+            } catch (e: Throwable) {
+                runOnUiThread { result.error("EXTRACT_FAILED", e.message ?: "解析文件失败", null) }
+            }
+        }.start()
+    }
+
+    /** 识别 PDF / Word 文档（优先系统 MIME，其次文件名后缀），非文档返回 null */
+    private fun resolveDocumentType(uri: Uri, intentType: String?): String? {
+        fun fromMime(m: String): String? = when {
+            m.contains("pdf") -> "pdf"
+            m.contains("wordprocessingml") -> "docx"
+            m.contains("msword") -> "doc"
+            else -> null
+        }
+        val resolverMime = try {
+            contentResolver.getType(uri)?.lowercase().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (resolverMime.startsWith("image/")) return null
+        fromMime(resolverMime)?.let { return it }
+        val fallback = intentType?.lowercase().orEmpty()
+        if (fallback.startsWith("image/")) return null
+        fromMime(fallback)?.let { return it }
+        val nameExt = resolveDisplayName(uri).lowercase().substringAfterLast('.', "")
+        if (nameExt in documentExtensions) return nameExt
+        val segExt = uri.lastPathSegment.orEmpty().lowercase().substringAfterLast('.', "")
+        return if (segExt in documentExtensions) segExt else null
+    }
+
+    private fun openUriInputStream(uri: Uri): java.io.InputStream? {
+        return try {
+            contentResolver.openInputStream(uri)
+        } catch (_: Exception) {
+            if (uri.scheme.equals("file", ignoreCase = true) && !uri.path.isNullOrBlank()) {
+                File(uri.path!!).takeIf { it.exists() && it.canRead() }?.inputStream()
+            } else {
+                null
+            }
+        }
+    }
+
+    /** 将微信 / QQ 传来的 PDF、Word 复制到私有 attachments/，后续直接挂为待办附件 */
+    private fun buildDocumentPayload(uri: Uri, intentType: String?, source: String): Map<String, String>? {
+        val docType = resolveDocumentType(uri, intentType) ?: return null
+        var dest: File? = null
+        return try {
+            var displayName = resolveDisplayName(uri).trim()
+            if (!displayName.lowercase().endsWith(".$docType")) {
+                displayName = "${displayName.substringBeforeLast('.', displayName)}.$docType"
+            }
+            val safeName = displayName.replace(Regex("""[\\/:*?"<>|]"""), "_").takeLast(120)
+            val dir = File(filesDir, "attachments")
+            if (!dir.exists()) dir.mkdirs()
+            val target = File(dir, "${System.currentTimeMillis()}_$safeName")
+            dest = target
+            val input = openUriInputStream(uri) ?: return null
+            var total = 0L
+            input.use { inp ->
+                FileOutputStream(target).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxSharedDocumentBytes) {
+                            throw IllegalStateException("文件超过 50MB")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total <= 0L) {
+                target.delete()
+                return null
+            }
+            mapOf(
+                "type" to "document",
+                "path" to target.absolutePath,
+                "name" to displayName,
+                "docType" to docType,
+                "source" to source,
+            )
+        } catch (_: Exception) {
+            dest?.let { runCatching { it.delete() } }
+            null
+        }
+    }
+
+    private fun pruneSharedInbox(dir: File) {
+        try {
+            val files = dir.listFiles()?.filter { it.isFile } ?: return
+            if (files.size <= 20) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - 20)
+                .forEach { it.delete() }
+        } catch (_: Exception) {
         }
     }
 

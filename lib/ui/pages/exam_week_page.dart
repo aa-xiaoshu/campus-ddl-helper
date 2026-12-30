@@ -99,6 +99,7 @@ class ExamWeekPage extends StatelessWidget {
             ],
           ),
           floatingActionButton: FloatingActionButton.extended(
+            heroTag: 'exam_week_add_fab',
             onPressed: () => _openAddExamSheet(context, tabIndex: 0),
             backgroundColor: AppPalette.examViolet,
             foregroundColor: Colors.white,

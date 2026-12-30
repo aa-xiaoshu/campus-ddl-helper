@@ -1,18 +1,22 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../adapters/yuketang/yuketang_adapter.dart';
 import '../../adapters/zhihuishu/zhihuishu_shortcut.dart';
 import '../../core/brand.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
+import '../../services/app_update_service.dart';
 import '../../services/local_attachment_service.dart';
 import '../widgets/app_toast.dart';
 import 'ai_settings_page.dart';
 import 'appearance_settings_page.dart';
 import 'chaoxing_login_page.dart';
 import 'exam_week_page.dart';
+import 'feature_guide_page.dart';
 import 'qr_scanner_page.dart';
 import 'reminder_settings_page.dart';
 import 'yuketang_login_page.dart';
@@ -371,10 +375,29 @@ class ToolsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
 
-              // 3. 同步日志 & 关于与隐私说明（集中在一处）
+              // 3. 指南、日志、更新与隐私说明
               Card(
                 child: Column(
                   children: [
+                    ListTile(
+                      leading: const Icon(Icons.menu_book_outlined,
+                          color: AppPalette.cobaltBrand),
+                      title: const Text('30 秒功能指南',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                      subtitle: const Text(
+                        '微信/QQ 划词与 PDF/Word 导入、考试周与小组件玩法',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => const FeatureGuidePage(),
+                          ),
+                        );
+                      },
+                    ),
+                    const Divider(),
                     ListTile(
                       leading: const Icon(Icons.history_outlined,
                           color: AppPalette.inkSecondary),
@@ -388,6 +411,8 @@ class ToolsPage extends StatelessWidget {
                       trailing: const Icon(Icons.chevron_right),
                       onTap: () => _showSyncLogsSheet(context),
                     ),
+                    const Divider(),
+                    const _CheckUpdateTile(),
                     const Divider(),
                     ListTile(
                       leading: const Icon(Icons.privacy_tip_outlined,
@@ -571,6 +596,202 @@ class ToolsPage extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _CheckUpdateTile extends StatefulWidget {
+  const _CheckUpdateTile();
+
+  @override
+  State<_CheckUpdateTile> createState() => _CheckUpdateTileState();
+}
+
+class _CheckUpdateTileState extends State<_CheckUpdateTile> {
+  bool _checking = false;
+  AppUpdateInfo? _lastFound;
+
+  Future<void> _handleCheckUpdate() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final info = await AppUpdateService.checkForUpdate();
+      if (!mounted) return;
+      if (info.hasUpdate) {
+        setState(() => _lastFound = info);
+        _showUpdateAvailableDialog(info);
+      } else {
+        setState(() => _lastFound = null);
+        showAppToast(context, '当前已是最新版本 (v${info.currentVersion})');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      _showCheckFailedDialog(e.toString());
+    } finally {
+      if (mounted) {
+        setState(() => _checking = false);
+      }
+    }
+  }
+
+  Future<void> _openExternalUrl(String rawUrl) async {
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+    final launched = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!launched && mounted) {
+      showAppToast(context, '无法调起浏览器，请复制链接后手动打开');
+    }
+  }
+
+  void _showUpdateAvailableDialog(AppUpdateInfo info) {
+    final sizeText = info.formattedApkSize;
+    final pub = info.publishedAt;
+    final dateText = pub == null
+        ? null
+        : '${pub.year}-${pub.month.toString().padLeft(2, '0')}-${pub.day.toString().padLeft(2, '0')}';
+    final metaParts = <String>[
+      'v${info.currentVersion} → ${info.tagName}',
+      if (sizeText != null) sizeText,
+      if (dateText != null) dateText,
+    ];
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('发现新版本 ${info.tagName}'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: AppPalette.cobaltSoft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  metaParts.join(' · '),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppPalette.cobaltBrand,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                info.releaseNotes.isEmpty
+                    ? '本次更新包含问题修复与体验优化，下载后可直接覆盖安装。'
+                    : info.releaseNotes,
+                style: const TextStyle(fontSize: 13.5, height: 1.5),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '说明：从 v0.1.7 起使用固定正式签名，下载 APK 后可直接覆盖安装，本地待办与设置不会丢失。',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: AppPalette.inkSecondary,
+                  height: 1.45,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('稍后再说'),
+          ),
+          TextButton(
+            onPressed: () async {
+              await Clipboard.setData(
+                ClipboardData(text: info.preferredDownloadUrl),
+              );
+              if (!mounted) return;
+              if (ctx.mounted) Navigator.pop(ctx);
+              showAppToast(context, '已复制新版本下载链接');
+            },
+            child: const Text('复制直链'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _openExternalUrl(info.preferredDownloadUrl);
+            },
+            child: const Text('前往下载'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showCheckFailedDialog(String errorDetail) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('检查更新失败'),
+        content: Text(
+          '暂时无法连接 GitHub 获取最新版本信息（国内网络波动或接口限流时常见）。你可以直接用浏览器打开 Releases 页面查看并下载。\n\n详情：$errorDetail',
+          style: const TextStyle(fontSize: 13.5, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _openExternalUrl(AppUpdateService.releasesPageUrl);
+            },
+            child: const Text('打开 Releases 页面'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitle = _checking
+        ? '正在向 GitHub 查询最新版本…'
+        : _lastFound != null
+            ? '发现新版本 ${_lastFound!.tagName}，点击查看更新内容'
+            : '当前版本 v${AppBrand.version} · 点击检查 GitHub 新版本';
+
+    return ListTile(
+      leading: _checking
+          ? const SizedBox(
+              width: 24,
+              height: 24,
+              child: Padding(
+                padding: EdgeInsets.all(2),
+                child: CircularProgressIndicator(strokeWidth: 2.2),
+              ),
+            )
+          : Icon(
+              Icons.system_update_outlined,
+              color: _lastFound != null
+                  ? AppPalette.cobaltBrand
+                  : AppPalette.inkSecondary,
+            ),
+      title: const Text(
+        '检查更新',
+        style: TextStyle(fontWeight: FontWeight.w600),
+      ),
+      subtitle: Text(
+        subtitle,
+        style: _lastFound != null
+            ? const TextStyle(
+                color: AppPalette.cobaltBrand,
+                fontWeight: FontWeight.w600,
+              )
+            : null,
+      ),
+      trailing: const Icon(Icons.chevron_right),
+      onTap: _checking ? null : _handleCheckUpdate,
     );
   }
 }

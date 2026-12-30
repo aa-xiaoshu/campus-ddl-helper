@@ -221,6 +221,14 @@ class AppController extends ChangeNotifier {
   bool showManualTodos = true;
   bool showCompletedInAgenda = false;
   bool showTaskPointBars = true;
+  bool showQuickGuideBanner = true;
+
+  Future<void> dismissQuickGuideBanner() async {
+    if (!showQuickGuideBanner) return;
+    showQuickGuideBanner = false;
+    await _db.setPref('dismissed_quick_guide_v1', '1');
+    notifyListeners();
+  }
 
   List<CourseItem> get allCourses => _courses;
   List<CourseItem> get visibleCourses =>
@@ -292,6 +300,7 @@ class AppController extends ChangeNotifier {
       showManualTodos = prefs['show_manual'] != '0';
       showCompletedInAgenda = prefs['show_completed'] == '1';
       showTaskPointBars = prefs['show_task_points'] != '0';
+      showQuickGuideBanner = prefs['dismissed_quick_guide_v1'] != '1';
       reminderConfig = ReminderConfig.fromPrefs(prefs);
       appearanceConfig = AppearanceConfig.fromPrefs(prefs);
       _loadExamReviewProgress(prefs['exam_review_progress_v1']);
@@ -705,9 +714,14 @@ class AppController extends ChangeNotifier {
 
   Future<void> deleteLocalTask(TaskItem task) async {
     if (!task.id.startsWith('local:')) return;
-    await LocalAttachmentService.deleteAttachmentFileIfPrivate(
-      task.attachmentPath,
-    );
+    // 同一份文档导入出多条待办时共用一个附件文件，最后一条删除时才清理文件
+    final path = task.attachmentPath;
+    final sharedByOthers = path != null &&
+        path.isNotEmpty &&
+        _tasks.any((t) => t.id != task.id && t.attachmentPath == path);
+    if (!sharedByOthers) {
+      await LocalAttachmentService.deleteAttachmentFileIfPrivate(path);
+    }
     await _db.deleteTask(task.id);
     await _reloadFromDb();
     notifyListeners();
@@ -1432,6 +1446,7 @@ class AppController extends ChangeNotifier {
   Future<List<ParsedTaskDraft>> extractWithCloudAiImage({
     required String imagePath,
     String? fallbackOcrText,
+    void Function(String status)? onProgress,
   }) async {
     final key = await _sessionStore.readCloudAiKey() ?? '';
     return _cloudAi.extractFromImage(
@@ -1439,6 +1454,7 @@ class AppController extends ChangeNotifier {
       apiKey: key,
       imagePath: imagePath,
       fallbackOcrText: fallbackOcrText,
+      onProgress: onProgress,
     );
   }
 }

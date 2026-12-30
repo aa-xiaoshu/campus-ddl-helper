@@ -5,6 +5,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/chinese_notice_parser.dart';
+import '../../services/document_import_service.dart';
 import '../../services/local_attachment_service.dart';
 import '../../services/offline_ocr_service.dart';
 import '../pages/ai_settings_page.dart';
@@ -18,6 +19,8 @@ class AddTaskSheet extends StatefulWidget {
     this.initialKind = TaskKind.assignment,
     this.initialSharedText,
     this.initialSharedImagePath,
+    this.initialSharedDocumentPath,
+    this.initialSharedDocumentName,
   });
 
   final AppController controller;
@@ -25,6 +28,8 @@ class AddTaskSheet extends StatefulWidget {
   final TaskKind initialKind;
   final String? initialSharedText;
   final String? initialSharedImagePath;
+  final String? initialSharedDocumentPath;
+  final String? initialSharedDocumentName;
 
   @override
   State<AddTaskSheet> createState() => _AddTaskSheetState();
@@ -51,11 +56,15 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   String? _textError;
   List<_EditableDraft> _textDrafts = [];
 
-  // Tab 3: 识图建卡（离线 OCR + 可选免费视觉 API）
+  // Tab 3: 识图 / 文档建卡（离线 OCR + 本地 PDF/Word 解析 + 可选免费视觉 API）
   final _ocrService = OfflineOcrService();
+  final _documentService = DocumentImportService();
   final _imagePicker = ImagePicker();
   final _ocrRawTextCtrl = TextEditingController();
   String? _pickedImagePath;
+  PickedAttachment? _pickedDocument;
+  bool _attachDocumentOnImport = true;
+  bool _documentSavedToTask = false;
   bool _isRunningOcr = false;
   String _ocrBusyLabel = '正在本地离线识图并还原表格行…';
   String? _ocrStatus;
@@ -85,10 +94,25 @@ class _AddTaskSheetState extends State<AddTaskSheet>
         if (mounted) _runLocalOcrOnPath(sharedImg);
       });
     }
+    final sharedDocPath = widget.initialSharedDocumentPath?.trim();
+    if (sharedDocPath != null && sharedDocPath.isNotEmpty) {
+      final sharedDocName =
+          (widget.initialSharedDocumentName?.trim().isNotEmpty == true)
+              ? widget.initialSharedDocumentName!.trim()
+              : sharedDocPath.split(RegExp(r'[\\/]')).last;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runLocalDocumentImport(sharedDocPath, sharedDocName);
+      });
+    }
   }
 
   @override
   void dispose() {
+    if (_pickedDocument != null && !_documentSavedToTask) {
+      LocalAttachmentService.deleteAttachmentFileIfPrivate(
+        _pickedDocument!.path,
+      );
+    }
     _tabController.dispose();
     _titleCtrl.dispose();
     _courseCtrl.dispose();
@@ -169,10 +193,16 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     if (mounted) setState(() {});
   }
 
+  TaskKind? get _preferredDefaultKind =>
+      widget.initialKind == TaskKind.exam ? TaskKind.exam : null;
+
   void _runLocalTextParse() {
     final raw = _pasteCtrl.text.trim();
     if (raw.isEmpty) return;
-    final drafts = ChineseNoticeParser.parseMultiLineText(raw);
+    final drafts = ChineseNoticeParser.parseMultiLineText(
+      raw,
+      defaultKind: _preferredDefaultKind,
+    );
     setState(() {
       _textError = null;
       _textStatus = '本地规则解析完成，共 ${drafts.length} 条';
@@ -238,6 +268,12 @@ class _AddTaskSheetState extends State<AddTaskSheet>
 
   /// 对指定本地图片路径执行 100% 本地离线 OCR（供相册选图与微信/QQ 分享直达共用，绝不自动上传云端）
   Future<void> _runLocalOcrOnPath(String imagePath) async {
+    if (_pickedDocument != null && !_documentSavedToTask) {
+      await LocalAttachmentService.deleteAttachmentFileIfPrivate(
+        _pickedDocument!.path,
+      );
+    }
+    _pickedDocument = null;
     _pickedImagePath = imagePath;
     // 保存 Key 不表示授权上传新选中的图片。
     setState(() {
@@ -249,7 +285,10 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       _ocrError = null;
     });
     try {
-      final res = await _ocrService.recognizeImageFile(imagePath);
+      final res = await _ocrService.recognizeImageFile(
+        imagePath,
+        defaultKind: _preferredDefaultKind,
+      );
       if (!mounted) return;
       final joinedRaw = res.rawRows.join('\n').trim();
       _ocrRawTextCtrl.text = joinedRaw;
@@ -267,6 +306,88 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       if (!mounted) return;
       setState(() {
         _ocrError = '识图失败：$e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isRunningOcr = false);
+      }
+    }
+  }
+
+  Future<void> _pickDocumentForImport() async {
+    try {
+      final picked = await LocalAttachmentService.pickAttachment();
+      if (picked == null || !mounted) return;
+      if (!DocumentImportService.isSupportedName(picked.name)) {
+        await LocalAttachmentService.deleteAttachmentFileIfPrivate(picked.path);
+        if (!mounted) return;
+        showAppToast(
+          context,
+          '仅支持导入 PDF、Word（.docx / .doc）文档；其它文件可在「手动新建」中作为附件添加',
+        );
+        return;
+      }
+      await _runLocalDocumentImport(picked.path, picked.name);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _ocrError = '选择文档失败：$e');
+    }
+  }
+
+  /// 对本地 PDF / Word 文件执行 100% 本机离线提取（绝不自动上传云端），并默认自动挂为待办附件
+  Future<void> _runLocalDocumentImport(String path, String name) async {
+    if (_pickedDocument != null &&
+        _pickedDocument!.path != path &&
+        !_documentSavedToTask) {
+      await LocalAttachmentService.deleteAttachmentFileIfPrivate(
+        _pickedDocument!.path,
+      );
+    }
+    _pickedDocument = PickedAttachment(path: path, name: name);
+    _attachDocumentOnImport = true;
+    _documentSavedToTask = false;
+    _pickedImagePath = null;
+
+    setState(() {
+      _isRunningOcr = true;
+      _ocrBusyLabel = '正在本地读取文档内容…';
+      _ocrRawTextCtrl.clear();
+      _ocrDrafts = [];
+      _ocrStatus = null;
+      _ocrError = null;
+    });
+
+    try {
+      final extraction = await _documentService.extract(
+        path: path,
+        name: name,
+        defaultKind: _preferredDefaultKind,
+        onProgress: (msg) {
+          if (mounted) setState(() => _ocrBusyLabel = msg);
+        },
+      );
+      if (!mounted) return;
+      _pickedImagePath = extraction.firstPageImage;
+      _ocrRawTextCtrl.text = extraction.rawText;
+
+      final kindLabel = extraction.kind == ImportDocKind.pdf
+          ? 'PDF'
+          : (extraction.kind == ImportDocKind.docx ? 'Word(.docx)' : 'Word(.doc)');
+      final truncateNote = extraction.pdfTruncated
+          ? '（已识别前 ${extraction.renderedPageImages.length}/${extraction.totalPages} 页，完整文件将自动挂为附件）'
+          : '（导入时将自动附带原文件）';
+
+      setState(() {
+        _ocrDrafts =
+            extraction.drafts.map((d) => _EditableDraft(draft: d)).toList();
+        _ocrStatus =
+            '$kindLabel 本地解析完成，共 ${extraction.drafts.length} 条$truncateNote';
+        _ocrError = extraction.warning;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _ocrError = '文档解析失败：$e';
       });
     } finally {
       if (mounted) {
@@ -319,17 +440,38 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       _ocrError = null;
     });
     try {
-      final drafts = _pickedImagePath != null
+      String? fallbackNote;
+      final rawDrafts = _pickedImagePath != null
           ? await widget.controller.extractWithCloudAiImage(
               imagePath: _pickedImagePath!,
               fallbackOcrText: _ocrRawTextCtrl.text,
+              onProgress: (msg) {
+                fallbackNote = msg;
+                if (mounted) setState(() => _ocrBusyLabel = msg);
+              },
             )
           : await widget.controller.extractWithCloudAiText(_ocrRawTextCtrl.text);
       if (!mounted) return;
+      final drafts = rawDrafts.map((d) {
+        if (widget.initialKind == TaskKind.exam && d.kind == TaskKind.manual) {
+          return ParsedTaskDraft(
+            title: d.title,
+            kind: TaskKind.exam,
+            courseName: d.courseName,
+            deadline: d.deadline,
+            location: d.location,
+            seatNumber: d.seatNumber,
+            note: d.note,
+          );
+        }
+        return d;
+      }).toList();
       final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
       setState(() {
         _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
-        _ocrStatus = 'AI 视觉整理完成（${sec}s），共 ${drafts.length} 条';
+        _ocrStatus = fallbackNote != null
+            ? '已自动切换备用模型完成整理（${sec}s），共 ${drafts.length} 条'
+            : 'AI 视觉整理完成（${sec}s），共 ${drafts.length} 条';
         if (drafts.isEmpty) {
           _ocrError = 'AI 未从图片中识别到有效作业或考试条目。';
         }
@@ -354,7 +496,10 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       });
       return;
     }
-    final drafts = ChineseNoticeParser.parseMultiLineText(raw);
+    final drafts = ChineseNoticeParser.parseMultiLineText(
+      raw,
+      defaultKind: _preferredDefaultKind,
+    );
     setState(() {
       _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
       _ocrStatus = drafts.isEmpty ? null : '本地规则重解析完成，共 ${drafts.length} 条';
@@ -366,12 +511,21 @@ class _AddTaskSheetState extends State<AddTaskSheet>
 
   Future<void> _importSelectedDrafts(
     List<_EditableDraft> list,
-    TaskSource source,
-  ) async {
+    TaskSource source, {
+    PickedAttachment? attachment,
+  }) async {
     final selected =
         list.where((e) => e.selected).map((e) => e.toDraft()).toList();
     if (selected.isEmpty) return;
-    final res = await widget.controller.importDrafts(selected, source: source);
+    final res = await widget.controller.importDrafts(
+      selected,
+      source: source,
+      attachmentPath: attachment?.path,
+      attachmentName: attachment?.name,
+    );
+    if (attachment != null && (res.added > 0 || res.updated > 0)) {
+      _documentSavedToTask = true;
+    }
     if (!mounted) return;
     Navigator.pop(context);
     showAppToast(context, res.toToastMessage());
@@ -408,13 +562,15 @@ class _AddTaskSheetState extends State<AddTaskSheet>
               ],
             ),
             Expanded(
-              child: TabBarView(
-                controller: _tabController,
-                children: [
-                  _buildManualTab(),
-                  _buildPasteTab(),
-                  _buildOcrTab(),
-                ],
+              child: ClipRect(
+                child: TabBarView(
+                  controller: _tabController,
+                  children: [
+                    _buildManualTab(),
+                    _buildPasteTab(),
+                    _buildOcrTab(),
+                  ],
+                ),
               ),
             ),
           ],
@@ -669,7 +825,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '选图后仅在本机识别。需要云端整理时请点下方按钮，确认后再发送。',
+          '选图或导入 PDF / Word 后仅在本机解析。需要云端整理时请点下方按钮，确认后再发送。',
           style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary, height: 1.4),
         ),
         const SizedBox(height: 12),
@@ -704,6 +860,56 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             ),
           ],
         ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _isRunningOcr ? null : _pickDocumentForImport,
+          icon: const Icon(Icons.description_outlined, size: 18),
+          label: const Text('导入 PDF / Word 文档（.pdf / .docx）'),
+        ),
+        if (_pickedDocument != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppPalette.cobaltSoft,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.attach_file_rounded,
+                  size: 16,
+                  color: AppPalette.cobaltBrand,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    _attachDocumentOnImport
+                        ? '导入时将自动附带：${_pickedDocument!.name}'
+                        : '已取消附带原文件：${_pickedDocument!.name}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppPalette.cobaltBrand,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  onPressed: () => setState(
+                    () => _attachDocumentOnImport = !_attachDocumentOnImport,
+                  ),
+                  child: Text(_attachDocumentOnImport ? '不附带' : '附带'),
+                ),
+              ],
+            ),
+          ),
+        ],
         if (_isRunningOcr) ...[
           const SizedBox(height: 20),
           const Center(child: CircularProgressIndicator()),
@@ -830,10 +1036,16 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           ),
           const SizedBox(height: 12),
           FilledButton(
-            onPressed: () =>
-                _importSelectedDrafts(_ocrDrafts, TaskSource.ocrImport),
+            onPressed: () => _importSelectedDrafts(
+              _ocrDrafts,
+              TaskSource.ocrImport,
+              attachment:
+                  _attachDocumentOnImport ? _pickedDocument : null,
+            ),
             child: Text(
-              '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片',
+              _pickedDocument != null && _attachDocumentOnImport
+                  ? '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片（含附件）'
+                  : '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片',
             ),
           ),
         ],

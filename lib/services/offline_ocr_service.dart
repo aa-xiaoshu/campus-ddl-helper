@@ -1,5 +1,6 @@
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
+import '../core/models/task_item.dart';
 import 'ai_notice_extractor.dart';
 import 'chinese_notice_parser.dart';
 
@@ -16,7 +17,10 @@ class OfflineOcrResult {
 /// 纯本地离线中文 OCR 服务（0 API Key、0 联网、不依赖 Google Play 服务）。
 /// 使用 google_mlkit_text_recognition 内嵌中文模型 + 坐标分行聚类还原表格/通知结构。
 class OfflineOcrService {
-  Future<OfflineOcrResult> recognizeImageFile(String filePath) async {
+  Future<OfflineOcrResult> recognizeImageFile(
+    String filePath, {
+    TaskKind? defaultKind,
+  }) async {
     final trimmedPath = filePath.trim();
     if (trimmedPath.isEmpty) {
       return const OfflineOcrResult(rawRows: [], drafts: []);
@@ -74,7 +78,10 @@ class OfflineOcrService {
       if (rows.isEmpty) {
         return const OfflineOcrResult(rawRows: [], drafts: []);
       }
-      final drafts = ChineseNoticeParser.parseMultiLineText(rows.join('\n'));
+      final drafts = ChineseNoticeParser.parseMultiLineText(
+        rows.join('\n'),
+        defaultKind: defaultKind,
+      );
       return OfflineOcrResult(rawRows: rows, drafts: drafts);
     } finally {
       await recognizer.close();

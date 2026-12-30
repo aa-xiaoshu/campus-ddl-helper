@@ -5,6 +5,7 @@ import '../data/app_controller.dart';
 import '../services/share_intake_service.dart';
 import 'pages/agenda_page.dart';
 import 'pages/courses_page.dart';
+import 'pages/exam_week_page.dart';
 import 'pages/grades_page.dart';
 import 'pages/tools_page.dart';
 import 'widgets/add_task_sheet.dart';
@@ -20,11 +21,12 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
+  int _openAddSheetCount = 0;
 
   @override
   void initState() {
     super.initState();
-    // 监听从微信 / QQ / 钉钉 / 相册系统分享直达的文字或图片
+    // 监听从微信 / QQ / 钉钉 / 相册通过分享、其他应用打开或划词菜单直达的文字与图片
     ShareIntakeService.listen(_handleIncomingShare);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final initial = await ShareIntakeService.consumeInitialShare();
@@ -34,9 +36,18 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  @override
+  void dispose() {
+    ShareIntakeService.clearListener();
+    super.dispose();
+  }
+
   void _handleIncomingShare(IncomingSharePayload payload) {
     if (!mounted) return;
     setState(() => _tabIndex = 0);
+    if (_openAddSheetCount > 0 && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
     if (payload.type == IncomingShareType.text &&
         payload.text != null &&
         payload.text!.isNotEmpty) {
@@ -51,34 +62,57 @@ class _HomeShellState extends State<HomeShell> {
         initialTabIndex: 2,
         initialSharedImagePath: payload.imagePath,
       );
+    } else if (payload.type == IncomingShareType.document &&
+        payload.documentPath != null &&
+        payload.documentPath!.isNotEmpty) {
+      _openAddSheet(
+        initialTabIndex: 2,
+        initialSharedDocumentPath: payload.documentPath,
+        initialSharedDocumentName: payload.documentName,
+      );
     }
   }
 
-  void _openAddSheet({
+  Future<void> _openAddSheet({
     int initialTabIndex = 0,
     String? initialSharedText,
     String? initialSharedImagePath,
-  }) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: AppPalette.surfaceCard,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (_) => AddTaskSheet(
-        controller: widget.controller,
-        initialTabIndex: initialTabIndex,
-        initialSharedText: initialSharedText,
-        initialSharedImagePath: initialSharedImagePath,
-      ),
-    );
+    String? initialSharedDocumentPath,
+    String? initialSharedDocumentName,
+  }) async {
+    _openAddSheetCount++;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: AppPalette.surfaceCard,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (_) => AddTaskSheet(
+          controller: widget.controller,
+          initialTabIndex: initialTabIndex,
+          initialSharedText: initialSharedText,
+          initialSharedImagePath: initialSharedImagePath,
+          initialSharedDocumentPath: initialSharedDocumentPath,
+          initialSharedDocumentName: initialSharedDocumentName,
+        ),
+      );
+    } finally {
+      if (_openAddSheetCount > 0) {
+        _openAddSheetCount--;
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = [
-      AgendaPage(controller: widget.controller),
+      AgendaPage(
+        controller: widget.controller,
+        onOpenExamWeek: () => setState(() => _tabIndex = 1),
+      ),
+      ExamWeekPage(controller: widget.controller),
       CoursesPage(controller: widget.controller),
       GradesPage(controller: widget.controller),
       ToolsPage(controller: widget.controller),
@@ -88,6 +122,7 @@ class _HomeShellState extends State<HomeShell> {
       body: IndexedStack(index: _tabIndex, children: pages),
       floatingActionButton: _tabIndex == 0
           ? FloatingActionButton.extended(
+              heroTag: 'home_add_task_fab',
               onPressed: _openAddSheet,
               backgroundColor: AppPalette.cobaltBrand,
               foregroundColor: Colors.white,
@@ -95,36 +130,59 @@ class _HomeShellState extends State<HomeShell> {
               label: const Text('记一条'),
             )
           : null,
-      bottomNavigationBar: Container(
-        decoration: const BoxDecoration(
-          border: Border(top: BorderSide(color: AppPalette.hairline)),
-        ),
-        child: NavigationBar(
-          selectedIndex: _tabIndex,
-          onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
-          destinations: const [
-            NavigationDestination(
-              icon: Icon(Icons.checklist_rounded),
-              selectedIcon: Icon(Icons.checklist_rounded),
-              label: '待办',
+      bottomNavigationBar: AnimatedBuilder(
+        animation: widget.controller,
+        builder: (context, _) {
+          final pendingExamCount = widget.controller.visibleExamTasks
+              .where((e) => !e.status.isDone)
+              .length;
+          return Container(
+            decoration: const BoxDecoration(
+              border: Border(top: BorderSide(color: AppPalette.hairline)),
             ),
-            NavigationDestination(
-              icon: Icon(Icons.menu_book_outlined),
-              selectedIcon: Icon(Icons.menu_book_rounded),
-              label: '课程',
+            child: NavigationBar(
+              selectedIndex: _tabIndex,
+              onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+              destinations: [
+                const NavigationDestination(
+                  icon: Icon(Icons.checklist_rounded),
+                  selectedIcon: Icon(Icons.checklist_rounded),
+                  label: '待办',
+                ),
+                NavigationDestination(
+                  icon: Badge(
+                    isLabelVisible: pendingExamCount > 0,
+                    label: Text('$pendingExamCount'),
+                    backgroundColor: AppPalette.examViolet,
+                    child: const Icon(Icons.event_note_outlined),
+                  ),
+                  selectedIcon: Badge(
+                    isLabelVisible: pendingExamCount > 0,
+                    label: Text('$pendingExamCount'),
+                    backgroundColor: AppPalette.examViolet,
+                    child: const Icon(Icons.event_note_rounded),
+                  ),
+                  label: '考试周',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.menu_book_outlined),
+                  selectedIcon: Icon(Icons.menu_book_rounded),
+                  label: '课程',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.grading_outlined),
+                  selectedIcon: Icon(Icons.grading_rounded),
+                  label: '成绩',
+                ),
+                const NavigationDestination(
+                  icon: Icon(Icons.grid_view_outlined),
+                  selectedIcon: Icon(Icons.grid_view_rounded),
+                  label: '工具',
+                ),
+              ],
             ),
-            NavigationDestination(
-              icon: Icon(Icons.grading_outlined),
-              selectedIcon: Icon(Icons.grading_rounded),
-              label: '成绩',
-            ),
-            NavigationDestination(
-              icon: Icon(Icons.grid_view_outlined),
-              selectedIcon: Icon(Icons.grid_view_rounded),
-              label: '工具',
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }

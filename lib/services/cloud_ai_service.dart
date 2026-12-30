@@ -69,10 +69,26 @@ class CloudAiException implements Exception {
   String toString() => message;
 }
 
+typedef ChatCompletionInvoker = Future<String> Function({
+  required String baseUrl,
+  required String apiKey,
+  required Map<String, Object?> body,
+  required Duration timeout,
+});
+
 /// 可选云端官方 API 直连服务（OpenAI Chat Completions 兼容协议）。
 /// - 主推官方长期免费模型（如智谱 GLM-4V-Flash / GLM-4-Flash），无需充值；
 /// - Key 仅保存在本机 Android Keystore，请求直连官方 API 域名，零中转服务器。
 class CloudAiService {
+  CloudAiService({
+    ChatCompletionInvoker? chatInvoker,
+    Duration fallbackDelay = const Duration(milliseconds: 600),
+  })  : _chatInvoker = chatInvoker,
+        _fallbackDelay = fallbackDelay;
+
+  final ChatCompletionInvoker? _chatInvoker;
+  final Duration _fallbackDelay;
+
   static const List<AiProviderPreset> presets = [
     AiProviderPreset(
       id: 'zhipu_free',
@@ -157,54 +173,79 @@ class CloudAiService {
     required String apiKey,
     required String text,
     DateTime? now,
+    void Function(String status)? onProgress,
   }) async {
     final model = config.effectiveTextModel;
     final baseUrl = config.effectiveBaseUrl;
     _validateConfig(baseUrl: baseUrl, model: model, apiKey: apiKey);
 
     final refNow = now ?? DateTime.now();
-    final content = await _postChatCompletion(
-      baseUrl: baseUrl,
-      apiKey: apiKey,
-      body: {
-        'model': model,
-        'temperature': 0.1,
-        'max_tokens': 1024,
-        'messages': [
-          {
-            'role': 'system',
-            'content': AiNoticeExtractor.buildSystemPrompt(refNow),
-          },
-          {
-            'role': 'user',
-            'content': AiNoticeExtractor.buildTextUserPrompt(text),
-          },
-        ],
-      },
-    );
+    final textCandidates = _buildTextFallbackChain(baseUrl, model);
+    CloudAiException? lastError;
 
-    return AiNoticeExtractor.parseAiResponseToDrafts(content, now: refNow);
+    for (var i = 0; i < textCandidates.length; i++) {
+      final candidate = textCandidates[i];
+      if (i > 0) {
+        onProgress?.call('主文本模型繁忙，正在自动切换备用模型 $candidate…');
+        if (_fallbackDelay > Duration.zero) {
+          await Future<void>.delayed(_fallbackDelay);
+        }
+      }
+      try {
+        final content = await _invokeChatCompletion(
+          baseUrl: baseUrl,
+          apiKey: apiKey,
+          body: {
+            'model': candidate,
+            'temperature': 0.1,
+            'max_tokens': 1024,
+            'messages': [
+              {
+                'role': 'system',
+                'content': AiNoticeExtractor.buildSystemPrompt(refNow),
+              },
+              {
+                'role': 'user',
+                'content': AiNoticeExtractor.buildTextUserPrompt(text),
+              },
+            ],
+          },
+          timeout: const Duration(seconds: 45),
+        );
+        if (content.trim().isNotEmpty) {
+          return AiNoticeExtractor.parseAiResponseToDrafts(content, now: refNow);
+        }
+        lastError = const CloudAiException('模型返回内容为空，请重试。');
+      } on CloudAiException catch (e) {
+        if (_isFatalNonRetryable(e)) rethrow;
+        lastError = e;
+      }
+    }
+
+    throw lastError ?? const CloudAiException('云端文本整理失败，请稍后重试。');
   }
 
-  /// 直接把截图发送给视觉大模型解析（若当前预设不支持视觉模型，则自动回退到 OCR 文本模式）
+  /// 直接把截图发送给视觉大模型解析（若当前预设不支持视觉模型，或视觉模型晚高峰全部 429 拥堵，则自动回退到同服务商备用视觉/文本模型）
   Future<List<ParsedTaskDraft>> extractFromImage({
     required CloudAiConfig config,
     required String apiKey,
     required String imagePath,
     String? fallbackOcrText,
     DateTime? now,
+    void Function(String status)? onProgress,
   }) async {
     final visionModel = config.effectiveVisionModel;
+    final cleanOcrFallback = fallbackOcrText?.trim() ?? '';
     if (visionModel.isEmpty) {
-      final fallback = fallbackOcrText?.trim() ?? '';
-      if (fallback.isEmpty) {
+      if (cleanOcrFallback.isEmpty) {
         throw const CloudAiException('当前所选模型仅支持纯文本，请先等待离线识图提取原文后再点击 AI 整理。');
       }
       return extractFromText(
         config: config,
         apiKey: apiKey,
-        text: fallback,
+        text: cleanOcrFallback,
         now: now,
+        onProgress: onProgress,
       );
     }
 
@@ -257,7 +298,7 @@ class CloudAiService {
           },
         ],
       };
-      return _postChatCompletion(
+      return _invokeChatCompletion(
         baseUrl: baseUrl,
         apiKey: apiKey,
         body: payload,
@@ -265,25 +306,113 @@ class CloudAiService {
       );
     }
 
-    String content;
-    try {
-      content = await callVision(visionModel);
-      if (content.trim().isEmpty && visionModel == 'glm-4.6v-flash') {
-        content = await callVision('glm-4v-flash');
+    final visionCandidates = _buildVisionFallbackChain(baseUrl, visionModel);
+    CloudAiException? lastError;
+
+    for (var i = 0; i < visionCandidates.length; i++) {
+      final candidate = visionCandidates[i];
+      if (i > 0) {
+        onProgress?.call('${visionCandidates[i - 1]} 当前繁忙，正在自动切换备用视觉模型 $candidate…');
+        if (_fallbackDelay > Duration.zero) {
+          await Future<void>.delayed(_fallbackDelay);
+        }
       }
-    } on CloudAiException catch (e) {
-      // 若账号/参数暂不兼容新版 glm-4.6v-flash，自动回退到最稳的 glm-4v-flash（401/403 密钥错除外）
-      final isAuthOrRateLimit = e.message.contains('API Key 无效') ||
-          e.message.contains('请求频率受限') ||
-          e.message.contains('网络连接失败');
-      if (visionModel == 'glm-4.6v-flash' && !isAuthOrRateLimit) {
-        content = await callVision('glm-4v-flash');
-      } else {
-        rethrow;
+      try {
+        final content = await callVision(candidate);
+        if (content.trim().isNotEmpty) {
+          return AiNoticeExtractor.parseAiResponseToDrafts(content, now: refNow);
+        }
+        lastError = CloudAiException('模型 $candidate 返回内容为空。');
+      } on CloudAiException catch (e) {
+        if (_isFatalNonRetryable(e)) rethrow;
+        lastError = e;
       }
     }
 
-    return AiNoticeExtractor.parseAiResponseToDrafts(content, now: refNow);
+    // 所有视觉模型均遇高峰限流/繁忙时，若已有离线 OCR 原文且服务商支持免费文本模型，自动回退到文本模型整理
+    if (cleanOcrFallback.isNotEmpty && config.effectiveTextModel.isNotEmpty) {
+      onProgress?.call('免费视觉通道当前拥堵，已自动改用文本模型 ${config.effectiveTextModel} 整理识图原文…');
+      if (_fallbackDelay > Duration.zero) {
+        await Future<void>.delayed(_fallbackDelay);
+      }
+      try {
+        return await extractFromText(
+          config: config,
+          apiKey: apiKey,
+          text: cleanOcrFallback,
+          now: refNow,
+          onProgress: onProgress,
+        );
+      } catch (_) {
+        // 文本兜底也失败时优先抛出原始视觉错误，方便用户理解原因
+      }
+    }
+
+    throw lastError ?? const CloudAiException('视觉模型调用失败，请稍后重试。');
+  }
+
+  static bool _isFatalNonRetryable(CloudAiException e) {
+    return e.message.contains('API Key 无效') ||
+        e.message.contains('网络连接失败');
+  }
+
+  static List<String> _buildVisionFallbackChain(
+    String baseUrl,
+    String primaryModel,
+  ) {
+    final chain = <String>[primaryModel];
+    if (baseUrl.toLowerCase().contains('bigmodel.cn')) {
+      for (final fallback in const [
+        'glm-4v-flash',
+        'glm-4.1v-thinking-flash',
+      ]) {
+        if (!chain.contains(fallback)) {
+          chain.add(fallback);
+        }
+      }
+    }
+    return chain;
+  }
+
+  static List<String> _buildTextFallbackChain(
+    String baseUrl,
+    String primaryModel,
+  ) {
+    final chain = <String>[primaryModel];
+    if (baseUrl.toLowerCase().contains('bigmodel.cn')) {
+      for (final fallback in const [
+        'glm-4-flash-250414',
+        'glm-4.5-flash',
+      ]) {
+        if (!chain.contains(fallback)) {
+          chain.add(fallback);
+        }
+      }
+    }
+    return chain;
+  }
+
+  Future<String> _invokeChatCompletion({
+    required String baseUrl,
+    required String apiKey,
+    required Map<String, Object?> body,
+    Duration timeout = const Duration(seconds: 45),
+  }) {
+    final invoker = _chatInvoker;
+    if (invoker != null) {
+      return invoker(
+        baseUrl: baseUrl,
+        apiKey: apiKey,
+        body: body,
+        timeout: timeout,
+      );
+    }
+    return _postChatCompletion(
+      baseUrl: baseUrl,
+      apiKey: apiKey,
+      body: body,
+      timeout: timeout,
+    );
   }
 
   /// 发送一条极短探针请求验证 API Key 是否可用

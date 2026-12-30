@@ -9,13 +9,16 @@ import 'package:campus_ddl/data/local_database.dart';
 import 'package:campus_ddl/data/secure_session_store.dart';
 import 'package:campus_ddl/services/chinese_notice_parser.dart';
 import 'package:campus_ddl/services/cloud_ai_service.dart';
+import 'package:campus_ddl/ui/home_shell.dart';
 import 'package:campus_ddl/ui/pages/agenda_page.dart';
 import 'package:campus_ddl/ui/pages/ai_settings_page.dart';
 import 'package:campus_ddl/ui/pages/appearance_settings_page.dart';
 import 'package:campus_ddl/ui/pages/courses_page.dart';
 import 'package:campus_ddl/ui/pages/exam_week_page.dart';
+import 'package:campus_ddl/ui/pages/feature_guide_page.dart';
 import 'package:campus_ddl/ui/pages/grades_page.dart';
 import 'package:campus_ddl/ui/pages/reminder_settings_page.dart';
+import 'package:campus_ddl/ui/pages/tools_page.dart';
 import 'package:campus_ddl/ui/widgets/add_task_sheet.dart';
 import 'package:campus_ddl/ui/widgets/task_card.dart';
 import 'package:flutter/material.dart';
@@ -117,6 +120,7 @@ class _SpyCloudAiService extends CloudAiService {
     required String imagePath,
     String? fallbackOcrText,
     DateTime? now,
+    void Function(String status)? onProgress,
   }) async {
     imageCalls++;
     return const [];
@@ -128,6 +132,7 @@ class _SpyCloudAiService extends CloudAiService {
     required String apiKey,
     required String text,
     DateTime? now,
+    void Function(String status)? onProgress,
   }) async {
     textCalls++;
     return [
@@ -694,13 +699,102 @@ void main() {
     expect(find.text('卡片不透明度'), findsOneWidget);
 
     await tester.scrollUntilVisible(
-      find.text('晴空雾蓝'),
+      find.widgetWithText(ChoiceChip, '晴空雾蓝'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(find.text('晴空雾蓝'));
+    await tester.tap(find.widgetWithText(ChoiceChip, '晴空雾蓝'));
     await tester.pumpAndSettle();
     expect(controller.appearanceConfig.presetId, 'mist_blue');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ToolsPage renders Check Update entry cleanly on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: ToolsPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('检查更新'),
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('检查更新'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('HomeShell exposes Exam Week as a first-class bottom tab cleanly on 360dp',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: HomeShell(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(find.text('待办'), findsOneWidget);
+    expect(find.text('考试周'), findsWidgets);
+    expect(find.text('课程'), findsOneWidget);
+    expect(find.text('成绩'), findsOneWidget);
+    expect(find.text('工具'), findsOneWidget);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('考试周'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('识图导考表'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('FeatureGuidePage renders concisely on 360dp and quick guide banner dismisses cleanly',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final controller = await _buildTestController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: AgendaPage(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('30 秒指南'), findsOneWidget);
+    await tester.tap(find.textContaining('30 秒指南'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(FeatureGuidePage), findsOneWidget);
+    expect(find.text('30 秒上手指南'), findsOneWidget);
+    expect(find.textContaining('导入高校DDL'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('不再显示提示'));
+    await tester.pumpAndSettle();
+    expect(controller.showQuickGuideBanner, isFalse);
+    expect(find.textContaining('30 秒指南'), findsNothing);
   });
 }
