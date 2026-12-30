@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../../core/models/task_item.dart';
@@ -83,7 +85,31 @@ class ExamWeekPage extends StatelessWidget {
           }
         }
 
-        return Scaffold(
+        final appearance = controller.appearanceConfig;
+        final examBgPath = appearance.examBackgroundImagePath;
+        final examBgFile = (examBgPath != null && examBgPath.isNotEmpty)
+            ? File(examBgPath)
+            : null;
+        final hasExistingExamBg = examBgFile != null && examBgFile.existsSync();
+        final hasExamPreset = appearance.examPresetId != null &&
+            appearance.examPresetId!.trim().isNotEmpty;
+        final useCustomExamBackdrop = hasExistingExamBg || hasExamPreset;
+
+        final baseTheme = Theme.of(context);
+        final examCardAlpha = hasExistingExamBg ? appearance.cardOpacity : 1.0;
+        final examBarAlpha =
+            hasExistingExamBg ? appearance.cardOpacity.clamp(0.75, 0.96) : 1.0;
+        final examCardColor =
+            AppPalette.surfaceCard.withValues(alpha: examCardAlpha);
+        final examBarColor = hasExistingExamBg
+            ? AppPalette.surfaceCard.withValues(alpha: examBarAlpha)
+            : appearance.effectiveExamPreset.color;
+        final effectiveSummaryCardColor = useCustomExamBackdrop
+            ? examCardColor
+            : (baseTheme.cardTheme.color ?? AppPalette.surfaceCard);
+
+        final scaffold = Scaffold(
+          backgroundColor: useCustomExamBackdrop ? Colors.transparent : null,
           appBar: AppBar(
             title: const Text('考试周'),
             actions: [
@@ -113,8 +139,7 @@ class ExamWeekPage extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
                 decoration: BoxDecoration(
-                  color: Theme.of(context).cardTheme.color ??
-                      AppPalette.surfaceCard,
+                  color: effectiveSummaryCardColor,
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(color: AppPalette.hairline),
                 ),
@@ -354,6 +379,50 @@ class ExamWeekPage extends StatelessWidget {
               ],
             ],
           ),
+        );
+
+        if (!useCustomExamBackdrop) {
+          return scaffold;
+        }
+
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(
+              child: ColoredBox(color: appearance.effectiveExamPreset.color),
+            ),
+            if (hasExistingExamBg) ...[
+              Positioned.fill(
+                child: Image.file(
+                  examBgFile,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) =>
+                      ColoredBox(color: appearance.effectiveExamPreset.color),
+                ),
+              ),
+              Positioned.fill(
+                child: ColoredBox(
+                  color: Colors.white.withValues(
+                    alpha: appearance.effectiveExamOverlayOpacity,
+                  ),
+                ),
+              ),
+            ],
+            Theme(
+              data: baseTheme.copyWith(
+                appBarTheme: baseTheme.appBarTheme.copyWith(
+                  backgroundColor: examBarColor,
+                ),
+                cardTheme: baseTheme.cardTheme.copyWith(
+                  color: examCardColor,
+                ),
+                chipTheme: baseTheme.chipTheme.copyWith(
+                  backgroundColor: examCardColor,
+                ),
+              ),
+              child: scaffold,
+            ),
+          ],
         );
       },
     );

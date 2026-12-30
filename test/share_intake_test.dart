@@ -11,6 +11,7 @@ import 'package:campus_ddl/data/local_database.dart';
 import 'package:campus_ddl/data/secure_session_store.dart';
 import 'package:campus_ddl/services/chinese_notice_parser.dart';
 import 'package:campus_ddl/services/cloud_ai_service.dart';
+import 'package:campus_ddl/services/local_attachment_service.dart';
 import 'package:campus_ddl/services/share_intake_service.dart';
 import 'package:campus_ddl/ui/home_shell.dart';
 import 'package:flutter/material.dart';
@@ -220,7 +221,39 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test('AndroidManifest registers SEND, SEND_MULTIPLE, VIEW(image/*) and PROCESS_TEXT without duplicate launcher icons',
+  test('LocalAttachmentService.pickDocument passes documentsOnly while pickAttachment stays backward-compatible',
+      () async {
+    const attachmentChannel =
+        MethodChannel('io.github.aaxiaoshu.campus_ddl/attachments');
+    final recordedArgs = <Object?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(attachmentChannel, (call) async {
+      if (call.method == 'pickFile') {
+        recordedArgs.add(call.arguments);
+        return {
+          'path': '/data/user/0/app/files/attachments/1_hw.pdf',
+          'name': 'hw.pdf',
+        };
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(attachmentChannel, null);
+    });
+
+    final anyFile = await LocalAttachmentService.pickAttachment();
+    final docFile = await LocalAttachmentService.pickDocument();
+
+    expect(anyFile?.name, 'hw.pdf');
+    expect(docFile?.name, 'hw.pdf');
+    expect(recordedArgs, [
+      null,
+      {'documentsOnly': true},
+    ]);
+  });
+
+  test('AndroidManifest registers singleTask, BROWSABLE VIEW, octet-stream/*/* document intake and PROCESS_TEXT without duplicate launcher icons',
       () {
     final manifestFile = File('android/app/src/main/AndroidManifest.xml');
     expect(manifestFile.existsSync(), isTrue);
@@ -231,14 +264,32 @@ void main() {
       RegExp(r'android\.intent\.category\.LAUNCHER').allMatches(xml).length,
       1,
     );
-    // Required intake actions
+    // SingleTask launch mode without empty taskAffinity
+    expect(xml, contains('android:launchMode="singleTask"'));
+    expect(xml, isNot(contains('android:taskAffinity=""')));
+    // Required intake actions & categories
     expect(xml, contains('android.intent.action.SEND'));
     expect(xml, contains('android.intent.action.SEND_MULTIPLE'));
     expect(xml, contains('android.intent.action.VIEW'));
     expect(xml, contains('android.intent.action.PROCESS_TEXT'));
+    expect(
+      RegExp(r'android\.intent\.category\.BROWSABLE').allMatches(xml).length,
+      greaterThanOrEqualTo(2),
+    );
+    // Required MIME types & schemes
     expect(xml, contains('android:mimeType="text/*"'));
     expect(xml, contains('android:mimeType="text/plain"'));
     expect(xml, contains('android:mimeType="image/*"'));
+    expect(xml, contains('android:mimeType="application/pdf"'));
+    expect(
+      xml,
+      contains(
+        'android:mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"',
+      ),
+    );
+    expect(xml, contains('android:mimeType="application/msword"'));
+    expect(xml, contains('android:mimeType="application/octet-stream"'));
+    expect(xml, contains('android:mimeType="*/*"'));
     expect(xml, contains('android:scheme="content"'));
     expect(xml, contains('android:scheme="file"'));
     // Clean activity-alias for floating text toolbar

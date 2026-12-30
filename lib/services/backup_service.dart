@@ -64,6 +64,8 @@ class BackupService {
     'ui_bg_preset',
     'ui_bg_overlay_opacity',
     'ui_card_opacity',
+    'appearance_exam_preset_id',
+    'appearance_exam_overlay_opacity',
   };
 
   /// 清理可能含临时授权参数（enc / cpi / token / vc3）的 URL，禁止写入备份文件

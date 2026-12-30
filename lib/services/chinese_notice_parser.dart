@@ -140,6 +140,19 @@ class ChineseNoticeParser {
   static final RegExp _courseCodeRe =
       RegExp(r'[\(（]\s*\d{5,}(?:[-－]\d{1,3})?\s*[\)）]');
   static final RegExp _weekBadgeRe = RegExp(r'第\s*\d{1,2}\s*周');
+  static final RegExp _timeRangeRe = RegExp(
+    r'\d{1,2}\s*[:：]\s*\d{2}\s*[-~～至]\s*\d{1,2}\s*[:：]\s*\d{2}',
+  );
+  static final RegExp _nonDeadlineContextRe = RegExp(
+    r'今天\s*(?:(?:是|的)?最后一次|布置的?|刚(?:布置|发|讲)?|发(?:布)?的?|留的?|通知|上课(?!前)|课上(?!前)|讲的?|上午的课|下午的课|晚上的课|的)|'
+    r'昨天\s*(?:(?:上午|早上|中午|下午|晚上|晚)?\s*\d{1,2}\s*[:：]\s*\d{2}\s*)?(?:布置的?|刚|发(?:布)?的?|留的?|通知|上课(?!前)|课上(?!前)|讲的?|的)|'
+    r'前天\s*(?:布置的?|发(?:布)?的?|留的?|通知|上课(?!前)|课上(?!前)|讲的?|的)',
+  );
+  static final RegExp _deadlineIntentRe = RegExp(
+    r'之前|截止|截至|提交|上交|要交|交到|交至|发到|发至|发送到|上传|到期|DDL|ddl|考试|开考|测验|答辩|打卡|'
+    r'(?:点半?|一刻|三刻|分|日|号|天|晚|早|午|周[一二三四五六日天]|星期[一二三四五六日天]|礼拜[一二三四五六日天]|\d{1,2}|上课|下课)\s*前|'
+    r'交(?!流|通|换|互|叉|界|易|涉|友|谈|际|警|大)',
+  );
 
   /// 直接从离线 OCR 坐标块解析出一条或多条待办/考试草稿
   static List<ParsedTaskDraft> parseFromOcrBlocks(
@@ -179,12 +192,17 @@ class ChineseNoticeParser {
         )
         .toList();
     final hadTableHeader = filteredLines.length < rawLines.length;
-    final lines = filteredLines.isNotEmpty ? filteredLines : rawLines;
+    final baseLines = filteredLines.isNotEmpty ? filteredLines : rawLines;
+    // 过滤微信/QQ 聊天记录顶部或气泡间的独立时间戳分隔行（如 "12月25日 下午1:06"、"昨天 20:15"）
+    final lines = _filterChatTimestampLines(baseLines, refNow);
 
-    // 情况 1：横向多行考试表/待办清单（至少有 2 行各自同时包含实质内容与日期）
+    // 情况 1：横向多行考试表/待办清单（至少有 2 行各自同时包含实质内容与日期，且非聊天续句）
     final substantiveDateLines = lines
         .where(
-          (l) => extractDateTime(l, refNow) != null && _hasSubstance(l, refNow),
+          (l) =>
+              extractDateTime(l, refNow) != null &&
+              _hasSubstance(l, refNow) &&
+              !_isDeadlineContinuationLine(l),
         )
         .length;
     if (substantiveDateLines >= 2) {
@@ -228,8 +246,8 @@ class ChineseNoticeParser {
       }
     }
 
-    // 情况 3：一整段微信/QQ/钉钉群通知或带表头的单行记录，合并解析为 1 条结构化待办
-    final merged = lines.join(' ');
+    // 情况 3：一整段微信/QQ/钉钉群通知（含多气泡拼接）或带表头的单行记录，合并解析为 1 条结构化待办
+    final merged = lines.join('\n');
     return [
       _parseSingleSegment(
         merged,
@@ -247,15 +265,16 @@ class ChineseNoticeParser {
     bool fromTableRow = false,
     TaskKind? defaultKind,
   }) {
-    final normalizedText = text.replaceAll(_weekBadgeRe, ' ');
-    final deadline = forcedDateTime ?? extractDateTime(normalizedText, now);
+    final normalizedWithLines = text.replaceAll(_weekBadgeRe, ' ');
+    final normalizedText =
+        normalizedWithLines.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final deadline =
+        forcedDateTime ?? extractDateTime(normalizedWithLines, now);
     final location = extractLocation(normalizedText);
     final seat = extractSeatNumber(normalizedText);
     var courseName = extractCourseName(normalizedText);
 
-    final hasTimeRange = RegExp(
-      r'\d{1,2}\s*[:：]\s*\d{2}\s*[-~～至]\s*\d{1,2}\s*[:：]\s*\d{2}',
-    ).hasMatch(normalizedText);
+    final hasTimeRange = _timeRangeRe.hasMatch(normalizedText);
 
     final isAssignment = _assignmentKeywords.any((k) => normalizedText.contains(k));
     final isExam = _examKeywords.any((k) => normalizedText.contains(k)) ||
@@ -601,6 +620,118 @@ class ChineseNoticeParser {
     return RegExp(r'^(?:[\(（]\d{1,3}[\)）]|\d{1,3}[.、)\）]?)$').hasMatch(line);
   }
 
+  static bool _isStandaloneChatTimestamp(String line) {
+    final trimmed = line.trim();
+    if (trimmed.isEmpty) return false;
+    // 考试时间段（14:00-15:30）不是聊天时间戳
+    if (_timeRangeRe.hasMatch(trimmed)) return false;
+    // 必须包含单个 HH:MM 时刻
+    if (!RegExp(r'(?<!\d)\d{1,2}\s*[:：]\s*\d{2}(?!\d)').hasMatch(trimmed)) {
+      return false;
+    }
+    // 含截止/提交/考试词则不是纯时间戳
+    if (RegExp(r'前|截止|截至|提交|上交|交|考|到期|DDL|ddl').hasMatch(trimmed)) {
+      return false;
+    }
+    var rest = trimmed;
+    rest = rest.replaceAll(
+      RegExp(r'20\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*[日号]?'),
+      '',
+    );
+    rest = rest.replaceAll(RegExp(r'\d{1,2}\s*月\s*\d{1,2}\s*[日号]?'), '');
+    rest = rest.replaceAll(
+      RegExp(r'(?<![\d\-/])\d{1,2}[-/]\d{1,2}(?![\d\-/])'),
+      '',
+    );
+    rest = rest.replaceAll(
+      RegExp(r'(?:本周|这周|下周|上周)?(?:周|星期|礼拜)[一二三四五六日天]'),
+      '',
+    );
+    rest = rest.replaceAll(
+      RegExp(r'昨天|前天|今天|上午|早上|早晨|清晨|中午|下午|午后|晚上|夜里|凌晨|半夜'),
+      '',
+    );
+    rest = rest.replaceAll(RegExp(r'(?<!\d)\d{1,2}\s*[:：]\s*\d{2}(?!\d)'), '');
+    rest = rest.replaceAll(RegExp(r'[\s,，.。:：()（）\[\]【】\-/·]'), '');
+    return rest.isEmpty;
+  }
+
+  static bool _looksLikeChatProse(String line) {
+    if (RegExp(r'[，,。；;！？!?]').hasMatch(line) && line.length >= 8) {
+      return true;
+    }
+    return RegExp(
+      r'同学们|各位同学|大家好|请大家|请把|请将|请于|请按时|请及时|请务必|@所有人|助教|老师|学姐|学长|邮箱|按时发送|作业|议论文|实验报告|交到|发到|发至|发送到|提交',
+    ).hasMatch(line);
+  }
+
+  static bool _looksLikeStructuredExamCard(List<String> lines) {
+    final hasConversationalSentence = lines.any(
+      (l) => RegExp(r'[，。！？]').hasMatch(l) && l.length >= 12,
+    );
+    if (hasConversationalSentence) return false;
+    final hasCardMarker = lines.any(
+      (l) =>
+          _courseCodeRe.hasMatch(l) ||
+          _weekBadgeRe.hasMatch(l) ||
+          _timeRangeRe.hasMatch(l),
+    );
+    if (hasCardMarker) return true;
+    final hasLocAndSeat = lines.any((l) => extractLocation(l) != null) &&
+        lines.any((l) => extractSeatNumber(l) != null);
+    return hasLocAndSeat;
+  }
+
+  static List<String> _filterChatTimestampLines(
+    List<String> lines,
+    DateTime now,
+  ) {
+    if (lines.length < 2) return lines;
+    final isExamCard = _looksLikeStructuredExamCard(lines);
+    final kept = <String>[];
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (_isStandaloneChatTimestamp(line)) {
+        if (RegExp(r'昨天|前天').hasMatch(line)) {
+          continue;
+        }
+        if (!isExamCard) {
+          final hasFollowingChatOrTask = lines.skip(i + 1).any(
+                (l) =>
+                    _looksLikeChatProse(l) ||
+                    (_hasSubstance(l, now) && extractDateTime(l, now) != null),
+              );
+          if (hasFollowingChatOrTask) {
+            continue;
+          }
+        }
+      }
+      kept.add(line);
+    }
+    return kept.isNotEmpty ? kept : lines;
+  }
+
+  /// 判断单行是否为多气泡聊天中的“仅补充截止时间/提交方式”的续句，避免把单次作业拆成多张卡片
+  static bool _isDeadlineContinuationLine(String line) {
+    if (extractLocation(line) != null ||
+        extractSeatNumber(line) != null ||
+        extractCourseName(line) != null ||
+        _courseCodeRe.hasMatch(line) ||
+        _timeRangeRe.hasMatch(line)) {
+      return false;
+    }
+    if (_examKeywords.any((k) => line.contains(k))) return false;
+    final hasDistinctTaskNoun = RegExp(
+      r'实验报告|课程论文|课程设计|大作业|小测|测验|答辩|汇报|问卷|PPT|材料|实验|报告|论文|作业',
+    ).hasMatch(line);
+    if (hasDistinctTaskNoun) return false;
+    return _deadlineIntentRe.hasMatch(line);
+  }
+
+  static String _stripNonDeadlineContext(String text) {
+    return text.replaceAll(_nonDeadlineContextRe, ' ');
+  }
+
   static String? _inferTableCourseName(String cleanTitle) {
     var candidate = cleanTitle
         .replaceAll(
@@ -621,25 +752,57 @@ class ChineseNoticeParser {
 
   /// 提取日期与时间，支持绝对日期（含点分日期）、中文月日、今天/明天/后天、本周X/下周X及中文口语时间
   static DateTime? extractDateTime(String text, DateTime now) {
+    final sanitized = _stripNonDeadlineContext(text);
+
     // 只在同一行内优先处理明确的改期，避免将旧日期和新时刻拼在一起。
     final changes = RegExp(
       r'(?:^|[，,。；;\s]|现|已)(?:延期至|延至|改为|调整至|推迟到|延长至)\s*[:：]?\s*',
-    ).allMatches(text);
+    ).allMatches(sanitized);
     if (changes.isNotEmpty) {
-      final replacement = text.substring(changes.last.end);
+      final replacement = sanitized.substring(changes.last.end);
       final revised = _extractSingleDateTime(replacement, now);
       if (revised != null) return revised;
     }
     // “今天 18:00 发布，明天 21:00 截止”只取截止段。
-    final parts = text.split(RegExp(r'[，,；;。]'));
-    if (parts.length > 1 && parts.any((p) => p.contains('发布'))) {
-      final targets = parts.where((p) => p.contains('截止') && !p.contains('发布'));
+    final publishParts = sanitized.split(RegExp(r'[\r\n，,；;。！!]'));
+    if (publishParts.length > 1 && publishParts.any((p) => p.contains('发布'))) {
+      final targets = publishParts.where(
+        (p) => (p.contains('截止') || p.contains('截至')) && !p.contains('发布'),
+      );
       if (targets.length == 1) {
         final due = _extractSingleDateTime(targets.single, now);
         if (due != null) return due;
       }
     }
-    return _extractSingleDateTime(text, now);
+
+    // 多句/多气泡通知：优先从明确带有截止/提交/考试意图的分句或整句中提取时间，避免误抓前文背景日期
+    final clauses = sanitized
+        .split(RegExp(r'[\r\n。！!；;，,]'))
+        .map((c) => c.trim())
+        .where((c) => c.isNotEmpty)
+        .toList();
+    if (clauses.length > 1) {
+      for (final clause in clauses) {
+        if (!_deadlineIntentRe.hasMatch(clause)) continue;
+        final dt = _extractSingleDateTime(clause, now);
+        if (dt != null) return dt;
+      }
+    }
+
+    final sentences = sanitized
+        .split(RegExp(r'[\r\n。！!；;]'))
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (sentences.length > 1) {
+      for (final sentence in sentences) {
+        if (!_deadlineIntentRe.hasMatch(sentence)) continue;
+        final dt = _extractSingleDateTime(sentence, now);
+        if (dt != null) return dt;
+      }
+    }
+
+    return _extractSingleDateTime(sanitized, now);
   }
 
   static DateTime? _extractSingleDateTime(String text, DateTime now) {

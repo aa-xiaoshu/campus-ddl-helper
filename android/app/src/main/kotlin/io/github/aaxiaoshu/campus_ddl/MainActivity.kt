@@ -102,10 +102,21 @@ class MainActivity : FlutterActivity() {
                             result.error("BUSY", "文件选择器已打开", null)
                             return@setMethodCallHandler
                         }
+                        val documentsOnly = call.argument<Boolean>("documentsOnly") ?: false
                         pendingPickResult = result
                         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
+                            if (documentsOnly) {
+                                putExtra(
+                                    Intent.EXTRA_MIME_TYPES,
+                                    arrayOf(
+                                        "application/pdf",
+                                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                        "application/msword",
+                                    ),
+                                )
+                            }
                         }
                         try {
                             @Suppress("DEPRECATION")
@@ -214,7 +225,7 @@ class MainActivity : FlutterActivity() {
             Intent.ACTION_PROCESS_TEXT -> extractProcessTextPayload(intent)
             Intent.ACTION_SEND -> extractSingleSendPayload(intent)
             Intent.ACTION_SEND_MULTIPLE -> extractMultipleSendPayload(intent)
-            Intent.ACTION_VIEW -> extractViewImagePayload(intent)
+            Intent.ACTION_VIEW -> extractViewPayload(intent)
             else -> null
         }
     }
@@ -335,20 +346,23 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private fun extractViewImagePayload(intent: Intent): Map<String, String>? {
-        val intentType = intent.type?.lowercase().orEmpty()
+    private fun extractViewPayload(intent: Intent): Map<String, String>? {
+        val intentType = intent.type?.lowercase()?.trim().orEmpty()
         val uri = intent.data ?: extractUrisFromClipData(intent).firstOrNull() ?: return null
         val scheme = uri.scheme?.lowercase().orEmpty()
         if (scheme != "content" && scheme != "file") return null
-        buildDocumentPayload(uri, intentType, "view")?.let { return it }
-        if (!intentType.startsWith("image/") && !isLikelyImageUri(uri, intentType)) return null
 
-        val copied = copySharedImageToInbox(uri, intentType) ?: return null
-        return mapOf(
-            "type" to "image",
-            "path" to copied.absolutePath,
-            "source" to "view",
-        )
+        buildDocumentPayload(uri, intentType, "view")?.let { return it }
+
+        if (intentType.startsWith("image/") || isLikelyImageUri(uri, intentType)) {
+            val copied = copySharedImageToInbox(uri, intentType) ?: return null
+            return mapOf(
+                "type" to "image",
+                "path" to copied.absolutePath,
+                "source" to "view",
+            )
+        }
+        return null
     }
 
     @Suppress("DEPRECATION")
@@ -397,18 +411,95 @@ class MainActivity : FlutterActivity() {
         return parts.joinToString("\n")
     }
 
+    private fun isGenericMime(mime: String?): Boolean {
+        val normalized = mime?.lowercase()?.trim().orEmpty()
+        return normalized.isEmpty() ||
+            normalized == "*/*" ||
+            normalized == "application/octet-stream"
+    }
+
+    private fun peekHeaderBytes(uri: Uri, maxBytes: Int = 12): ByteArray? {
+        return try {
+            openUriInputStream(uri)?.use { input ->
+                val buf = ByteArray(maxBytes)
+                var offset = 0
+                while (offset < maxBytes) {
+                    val n = input.read(buf, offset, maxBytes - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+                if (offset > 0) buf.copyOf(offset) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun peekImageMimeFromHeader(uri: Uri): String? {
+        val header = peekHeaderBytes(uri) ?: return null
+        if (header.size >= 8 &&
+            header[0] == 0x89.toByte() &&
+            header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() &&
+            header[3] == 0x47.toByte() &&
+            header[4] == 0x0D.toByte() &&
+            header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() &&
+            header[7] == 0x0A.toByte()
+        ) {
+            return "image/png"
+        }
+        if (header.size >= 3 &&
+            header[0] == 0xFF.toByte() &&
+            header[1] == 0xD8.toByte() &&
+            header[2] == 0xFF.toByte()
+        ) {
+            return "image/jpeg"
+        }
+        if (header.size >= 4 &&
+            header[0] == 0x47.toByte() &&
+            header[1] == 0x49.toByte() &&
+            header[2] == 0x46.toByte() &&
+            header[3] == 0x38.toByte()
+        ) {
+            return "image/gif"
+        }
+        if (header.size >= 12 &&
+            header[0] == 0x52.toByte() &&
+            header[1] == 0x49.toByte() &&
+            header[2] == 0x46.toByte() &&
+            header[3] == 0x46.toByte() &&
+            header[8] == 0x57.toByte() &&
+            header[9] == 0x45.toByte() &&
+            header[10] == 0x42.toByte() &&
+            header[11] == 0x50.toByte()
+        ) {
+            return "image/webp"
+        }
+        if (header.size >= 2 &&
+            header[0] == 0x42.toByte() &&
+            header[1] == 0x4D.toByte()
+        ) {
+            return "image/bmp"
+        }
+        return null
+    }
+
     private fun resolveImageMimeType(uri: Uri, fallbackMimeType: String?): String {
         val resolverType = try {
             contentResolver.getType(uri)?.lowercase()?.trim()
         } catch (_: Exception) {
             null
         }
-        if (!resolverType.isNullOrEmpty() && resolverType != "image/*" && resolverType != "*/*") {
+        if (!resolverType.isNullOrEmpty() && resolverType != "image/*" && !isGenericMime(resolverType)) {
             return resolverType
         }
         val fallback = fallbackMimeType?.lowercase()?.trim().orEmpty()
-        if (fallback.isNotEmpty() && fallback != "image/*" && fallback != "*/*") {
+        if (fallback.isNotEmpty() && fallback != "image/*" && !isGenericMime(fallback)) {
             return fallback
+        }
+        if (resolverType == "image/*" || fallback == "image/*") {
+            return "image/*"
         }
         return resolverType ?: fallback
     }
@@ -418,22 +509,31 @@ class MainActivity : FlutterActivity() {
         if (mime.startsWith("image/")) return true
         val ext = extractSafeImageExtensionFromName(resolveDisplayName(uri))
             ?: extractSafeImageExtensionFromName(uri.lastPathSegment.orEmpty())
-        return ext != null
+        if (ext != null) return true
+        if (isGenericMime(mime)) {
+            return peekImageMimeFromHeader(uri) != null
+        }
+        return false
     }
 
     private fun resolveImageExtension(uri: Uri, mimeType: String): String {
-        val lower = mimeType.lowercase()
+        val lower = mimeType.lowercase().trim()
+        val effectiveMime = if (isGenericMime(lower) || lower == "image/*") {
+            peekImageMimeFromHeader(uri) ?: lower
+        } else {
+            lower
+        }
         return when {
-            lower.contains("png") -> ".png"
-            lower.contains("webp") -> ".webp"
-            lower.contains("gif") -> ".gif"
-            lower.contains("heic") -> ".heic"
-            lower.contains("heif") -> ".heif"
-            lower.contains("bmp") -> ".bmp"
-            lower.contains("jpeg") || lower.contains("jpg") -> ".jpg"
+            effectiveMime.contains("png") -> ".png"
+            effectiveMime.contains("webp") -> ".webp"
+            effectiveMime.contains("gif") -> ".gif"
+            effectiveMime.contains("heic") -> ".heic"
+            effectiveMime.contains("heif") -> ".heif"
+            effectiveMime.contains("bmp") -> ".bmp"
+            effectiveMime.contains("jpeg") || effectiveMime.contains("jpg") -> ".jpg"
             else -> {
                 val fromMime = MimeTypeMap.getSingleton()
-                    .getExtensionFromMimeType(lower)
+                    .getExtensionFromMimeType(effectiveMime)
                     ?.lowercase()
                     ?.let { if (it == "jpeg") "jpg" else it }
                 if (!fromMime.isNullOrBlank() && fromMime in allowedImageExtensions) {
@@ -506,7 +606,7 @@ class MainActivity : FlutterActivity() {
         }.start()
     }
 
-    /** 识别 PDF / Word 文档（优先系统 MIME，其次文件名后缀），非文档返回 null */
+    /** 识别 PDF / Word 文档（优先系统 MIME，其次文件名后缀，最后在通用流下探测文件头魔数），非文档返回 null */
     private fun resolveDocumentType(uri: Uri, intentType: String?): String? {
         fun fromMime(m: String): String? = when {
             m.contains("pdf") -> "pdf"
@@ -515,19 +615,63 @@ class MainActivity : FlutterActivity() {
             else -> null
         }
         val resolverMime = try {
-            contentResolver.getType(uri)?.lowercase().orEmpty()
+            contentResolver.getType(uri)?.lowercase()?.trim().orEmpty()
         } catch (_: Exception) {
             ""
         }
         if (resolverMime.startsWith("image/")) return null
         fromMime(resolverMime)?.let { return it }
-        val fallback = intentType?.lowercase().orEmpty()
+        val fallback = intentType?.lowercase()?.trim().orEmpty()
         if (fallback.startsWith("image/")) return null
         fromMime(fallback)?.let { return it }
-        val nameExt = resolveDisplayName(uri).lowercase().substringAfterLast('.', "")
+
+        val displayName = resolveDisplayName(uri).trim()
+        val nameExt = displayName.substringAfterLast('.', "").lowercase()
         if (nameExt in documentExtensions) return nameExt
-        val segExt = uri.lastPathSegment.orEmpty().lowercase().substringAfterLast('.', "")
-        return if (segExt in documentExtensions) segExt else null
+        val segExt = uri.lastPathSegment.orEmpty().substringAfterLast('.', "").lowercase()
+        if (segExt in documentExtensions) return segExt
+
+        if (isGenericMime(resolverMime) && isGenericMime(fallback)) {
+            val explicitExt = nameExt.ifEmpty { segExt }
+            val hasKnownOtherExt = explicitExt.isNotEmpty() &&
+                explicitExt !in setOf("bin", "tmp", "dat", "file", "unknown") &&
+                explicitExt.length <= 5 &&
+                explicitExt.all { it.isLetterOrDigit() }
+            val header = peekHeaderBytes(uri)
+            if (header != null) {
+                if (header.size >= 4 &&
+                    header[0] == 0x25.toByte() &&
+                    header[1] == 0x50.toByte() &&
+                    header[2] == 0x44.toByte() &&
+                    header[3] == 0x46.toByte()
+                ) {
+                    return "pdf"
+                }
+                if (!hasKnownOtherExt &&
+                    header.size >= 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+                ) {
+                    return "docx"
+                }
+                if (!hasKnownOtherExt &&
+                    header.size >= 8 &&
+                    header[0] == 0xD0.toByte() &&
+                    header[1] == 0xCF.toByte() &&
+                    header[2] == 0x11.toByte() &&
+                    header[3] == 0xE0.toByte() &&
+                    header[4] == 0xA1.toByte() &&
+                    header[5] == 0xB1.toByte() &&
+                    header[6] == 0x1A.toByte() &&
+                    header[7] == 0xE1.toByte()
+                ) {
+                    return "doc"
+                }
+            }
+        }
+        return null
     }
 
     private fun openUriInputStream(uri: Uri): java.io.InputStream? {

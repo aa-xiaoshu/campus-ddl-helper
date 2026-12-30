@@ -133,12 +133,23 @@ class AppController extends ChangeNotifier {
   AppearanceConfig appearanceConfig = const AppearanceConfig();
 
   String get appearanceSummary {
-    if (appearanceConfig.hasBackgroundImage) {
-      final cardPct = (appearanceConfig.cardOpacity * 100).round();
-      final veilPct = (appearanceConfig.overlayOpacity * 100).round();
+    final cfg = appearanceConfig;
+    final hasMainCustom = cfg.hasBackgroundImage || cfg.presetId != 'default';
+    if (cfg.hasCustomExamBackground) {
+      if (hasMainCustom) {
+        return '待办与考试周已分别自定义背景';
+      }
+      final examDesc = cfg.hasExamCustomImage
+          ? '自定义背景图'
+          : cfg.effectiveExamPreset.label;
+      return '考试周已独立设置背景（$examDesc）';
+    }
+    if (cfg.hasBackgroundImage) {
+      final cardPct = (cfg.cardOpacity * 100).round();
+      final veilPct = (cfg.overlayOpacity * 100).round();
       return '自定义背景图 · 卡片不透明 $cardPct% · 蒙层 $veilPct%';
     }
-    return '底色：${appearanceConfig.preset.label}';
+    return '底色：${cfg.preset.label}';
   }
 
   int examReviewProgressFor(String taskId) =>
@@ -406,7 +417,10 @@ class AppController extends ChangeNotifier {
       appearanceConfig.copyWith(backgroundImagePath: destPath),
     );
 
-    if (oldPath != null && oldPath.isNotEmpty && oldPath != destPath) {
+    if (oldPath != null &&
+        oldPath.isNotEmpty &&
+        oldPath != destPath &&
+        oldPath != appearanceConfig.examBackgroundImagePath) {
       try {
         final oldFile = File(oldPath);
         if (await oldFile.exists()) await oldFile.delete();
@@ -419,7 +433,9 @@ class AppController extends ChangeNotifier {
     await updateAppearanceConfig(
       appearanceConfig.copyWith(clearBackgroundImage: true),
     );
-    if (oldPath != null && oldPath.isNotEmpty) {
+    if (oldPath != null &&
+        oldPath.isNotEmpty &&
+        oldPath != appearanceConfig.examBackgroundImagePath) {
       try {
         final oldFile = File(oldPath);
         if (await oldFile.exists()) await oldFile.delete();
@@ -427,9 +443,83 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// 为「考试周」页面单独设置相册背景图（存至应用私有目录，不影响待办主背景）
+  Future<void> setExamBackgroundImageFromPickedPath(String pickedPath) async {
+    final src = File(pickedPath);
+    if (!await src.exists()) return;
+    final dir = await getApplicationDocumentsDirectory();
+    final wpDir = Directory('${dir.path}/wallpapers');
+    if (!await wpDir.exists()) {
+      await wpDir.create(recursive: true);
+    }
+    final oldPath = appearanceConfig.examBackgroundImagePath;
+    final ext = pickedPath.toLowerCase().endsWith('.png') ? '.png' : '.jpg';
+    final destPath =
+        '${wpDir.path}/exam_bg_${DateTime.now().millisecondsSinceEpoch}$ext';
+    await src.copy(destPath);
+
+    await updateAppearanceConfig(
+      appearanceConfig.copyWith(examBackgroundImagePath: destPath),
+    );
+
+    if (oldPath != null &&
+        oldPath.isNotEmpty &&
+        oldPath != destPath &&
+        oldPath != appearanceConfig.backgroundImagePath) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) await oldFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> clearExamBackgroundImage() async {
+    final oldPath = appearanceConfig.examBackgroundImagePath;
+    await updateAppearanceConfig(
+      appearanceConfig.copyWith(clearExamBackgroundImage: true),
+    );
+    if (oldPath != null &&
+        oldPath.isNotEmpty &&
+        oldPath != appearanceConfig.backgroundImagePath) {
+      try {
+        final oldFile = File(oldPath);
+        if (await oldFile.exists()) await oldFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// 仅将考试周外观恢复为「跟随待办背景」
+  Future<void> resetExamAppearance() async {
+    final oldExam = appearanceConfig.examBackgroundImagePath;
+    await updateAppearanceConfig(
+      appearanceConfig.copyWith(
+        clearExamBackgroundImage: true,
+        clearExamPreset: true,
+        clearExamOverlayOpacity: true,
+      ),
+    );
+    if (oldExam != null &&
+        oldExam.isNotEmpty &&
+        oldExam != appearanceConfig.backgroundImagePath) {
+      try {
+        final oldFile = File(oldExam);
+        if (await oldFile.exists()) await oldFile.delete();
+      } catch (_) {}
+    }
+  }
+
   Future<void> resetAppearance() async {
-    await clearBackgroundImage();
+    final oldMain = appearanceConfig.backgroundImagePath;
+    final oldExam = appearanceConfig.examBackgroundImagePath;
     await updateAppearanceConfig(const AppearanceConfig());
+    for (final path in {oldMain, oldExam}) {
+      if (path != null && path.isNotEmpty) {
+        try {
+          final oldFile = File(path);
+          if (await oldFile.exists()) await oldFile.delete();
+        } catch (_) {}
+      }
+    }
   }
 
   /// 为任意待办/考试（含学习通/雨课堂同步的考试）绑定或移除本地复习资料附件

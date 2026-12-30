@@ -12,8 +12,10 @@ import 'package:campus_ddl/data/secure_session_store.dart';
 import 'package:campus_ddl/services/chinese_notice_parser.dart';
 import 'package:campus_ddl/services/cloud_ai_service.dart';
 import 'package:campus_ddl/services/document_import_service.dart';
+import 'package:campus_ddl/services/offline_ocr_service.dart';
 import 'package:campus_ddl/services/share_intake_service.dart';
 import 'package:campus_ddl/ui/home_shell.dart';
+import 'package:campus_ddl/ui/widgets/add_task_sheet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -94,6 +96,26 @@ class _SpyCloudAi extends CloudAiService {
   }) async {
     calls++;
     return const [];
+  }
+}
+
+class _FakeOfflineOcr extends OfflineOcrService {
+  _FakeOfflineOcr(this.rows);
+
+  final List<String> rows;
+  final List<String> recognizedPaths = [];
+
+  @override
+  Future<OfflineOcrResult> recognizeImageFile(
+    String filePath, {
+    TaskKind? defaultKind,
+  }) async {
+    recognizedPaths.add(filePath);
+    final drafts = ChineseNoticeParser.parseMultiLineText(
+      rows.join('\n'),
+      defaultKind: defaultKind,
+    );
+    return OfflineOcrResult(rawRows: rows, drafts: drafts);
   }
 }
 
@@ -347,6 +369,237 @@ void main() {
       '/data/user/0/app/files/attachments/1798_exam.docx',
     );
     expect(db.savedTasks.first.attachmentName, '期末考试通知.docx');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Opening a shared .pdf via HomeShell still lets user switch to Tab 2 (粘贴文字) and Tab 1 (手动新建) while keeping the .pdf attached',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const pdfPath = '/data/user/0/app/files/attachments/1798_lab3.pdf';
+    const pdfName = '实验三要求.pdf';
+    final deletedPaths = <String>[];
+
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(shareChannel, (call) async {
+      if (call.method == 'getInitialShare') {
+        return {
+          'type': 'document',
+          'path': pdfPath,
+          'name': pdfName,
+          'source': 'view',
+        };
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(attachmentChannel, (call) async {
+      if (call.method == 'renderPdfPages') {
+        return {'pages': const <String>[], 'pageCount': 1};
+      }
+      if (call.method == 'deletePrivateFile') {
+        final p = (call.arguments as Map?)?['path']?.toString();
+        if (p != null) deletedPaths.add(p);
+        return true;
+      }
+      return null;
+    });
+
+    // 1) 打开 PDF 后自由切到「粘贴文字」页签解析微信群通知，并附带原 PDF 导入
+    final dbPaste = _MemDb();
+    final ctrlPaste = AppController(
+      database: dbPaste,
+      sessionStore: _MemSessionStore(),
+      cloudAiService: _SpyCloudAi(),
+    );
+    await ctrlPaste.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: HomeShell(controller: ctrlPaste),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('已带入文件：$pdfName'), findsOneWidget);
+
+    // 切换到 Tab 2「粘贴文字」
+    await tester.tap(find.text('粘贴文字'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已带入文件：$pdfName'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '周二晚上8点前交实验三报告');
+    await tester.tap(find.text('本地规则解析'));
+    await tester.pumpAndSettle();
+
+    final pasteImportBtn = find.text('导入选中的 1 条待办（含附件）');
+    final pasteScrollable = find.descendant(
+      of: find.byType(ListView).last,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      pasteImportBtn,
+      200,
+      scrollable: pasteScrollable.first,
+    );
+    await tester.tap(pasteImportBtn);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+
+    expect(dbPaste.savedTasks.length, 1);
+    expect(dbPaste.savedTasks.first.source, TaskSource.textParse);
+    expect(dbPaste.savedTasks.first.deadline, isNotNull);
+    expect(dbPaste.savedTasks.first.deadline!.hour, 20);
+    expect(dbPaste.savedTasks.first.deadline!.minute, 0);
+    expect(dbPaste.savedTasks.first.attachmentPath, pdfPath);
+    expect(dbPaste.savedTasks.first.attachmentName, pdfName);
+    expect(deletedPaths, isEmpty);
+    expect(tester.takeException(), isNull);
+
+    // 2) 打开 PDF 后自由切到「手动新建」页签，标题已按文件名预填且原 PDF 已附带
+    final dbManual = _MemDb();
+    final ctrlManual = AppController(
+      database: dbManual,
+      sessionStore: _MemSessionStore(),
+      cloudAiService: _SpyCloudAi(),
+    );
+    await ctrlManual.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        key: const ValueKey('manual-pdf-flow'),
+        theme: buildAppTheme(),
+        home: HomeShell(controller: ctrlManual),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('手动新建'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('已带入文件：$pdfName（任意页签保存均附带）'), findsOneWidget);
+    expect(find.text('实验三要求'), findsOneWidget);
+    expect(find.text('将附带已带入文件：$pdfName'), findsOneWidget);
+
+    // 切换「不附带」/「附带」开关正常工作
+    await tester.tap(find.text('不附带'));
+    await tester.pumpAndSettle();
+    expect(find.text('已暂停附带：$pdfName'), findsOneWidget);
+    expect(find.text('保存到看板'), findsOneWidget);
+    await tester.tap(find.text('附带'));
+    await tester.pumpAndSettle();
+    expect(find.text('已带入文件：$pdfName（任意页签保存均附带）'), findsOneWidget);
+
+    final saveBtn = find.text('保存到看板（含附件）');
+    final manualScrollable = find.descendant(
+      of: find.byType(ListView).last,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      saveBtn,
+      200,
+      scrollable: manualScrollable.first,
+    );
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(dbManual.savedTasks.length, 1);
+    expect(dbManual.savedTasks.first.title, '实验三要求');
+    expect(dbManual.savedTasks.first.attachmentPath, pdfPath);
+    expect(dbManual.savedTasks.first.attachmentName, pdfName);
+    expect(deletedPaths, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Picking a screenshot for OCR on Tab 3 preserves an already-attached .pdf document',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const pdfPath = '/data/user/0/app/files/attachments/1798_guide.pdf';
+    const pdfName = '计网实验指导书.pdf';
+    final deletedPaths = <String>[];
+
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(attachmentChannel, (call) async {
+      if (call.method == 'renderPdfPages') {
+        return {'pages': const <String>[], 'pageCount': 1};
+      }
+      if (call.method == 'deletePrivateFile') {
+        final p = (call.arguments as Map?)?['path']?.toString();
+        if (p != null) deletedPaths.add(p);
+        return true;
+      }
+      return null;
+    });
+
+    final db = _MemDb();
+    final controller = AppController(
+      database: db,
+      sessionStore: _MemSessionStore(),
+      cloudAiService: _SpyCloudAi(),
+    );
+    await controller.initialize();
+
+    final fakeOcr = _FakeOfflineOcr(
+      ['《计算机网络》实验三报告 2027-01-15 23:59 截止'],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: Scaffold(
+          body: AddTaskSheet(
+            controller: controller,
+            initialTabIndex: 2,
+            initialSharedDocumentPath: pdfPath,
+            initialSharedDocumentName: pdfName,
+            ocrService: fakeOcr,
+            imagePickerOverride: (_) async => '/tmp/teacher_notice.jpg',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('已带入文件：$pdfName'), findsOneWidget);
+
+    // 在 Tab 3 继续从相册选截图识图，不能清除已带入的 PDF
+    await tester.tap(find.text('从相册选截图'));
+    await tester.pumpAndSettle();
+
+    expect(fakeOcr.recognizedPaths, ['/tmp/teacher_notice.jpg']);
+    expect(deletedPaths, isEmpty);
+    expect(find.textContaining('已带入文件：$pdfName'), findsOneWidget);
+    expect(find.text('2027-01-15 23:59'), findsOneWidget);
+
+    final importBtn = find.text('一键导入选中的 1 条卡片（含附件）');
+    final ocrScrollable = find.descendant(
+      of: find.byType(ListView).last,
+      matching: find.byType(Scrollable),
+    );
+    await tester.scrollUntilVisible(
+      importBtn,
+      200,
+      scrollable: ocrScrollable.first,
+    );
+    await tester.tap(importBtn);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+
+    expect(db.savedTasks.length, 1);
+    expect(db.savedTasks.first.source, TaskSource.ocrImport);
+    expect(db.savedTasks.first.deadline, DateTime(2027, 1, 15, 23, 59));
+    expect(db.savedTasks.first.attachmentPath, pdfPath);
+    expect(db.savedTasks.first.attachmentName, pdfName);
+    expect(deletedPaths, isEmpty);
     expect(tester.takeException(), isNull);
   });
 

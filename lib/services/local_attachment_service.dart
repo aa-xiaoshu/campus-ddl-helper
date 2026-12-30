@@ -19,8 +19,17 @@ class LocalAttachmentService {
       MethodChannel('io.github.aaxiaoshu.campus_ddl/attachments');
 
   /// 打开系统文件选择器并导入一份附件到本机私有目录；用户取消时返回 null
-  static Future<PickedAttachment?> pickAttachment() async {
-    final res = await _channel.invokeMapMethod<Object?, Object?>('pickFile');
+  static Future<PickedAttachment?> pickAttachment() => _pickFile();
+
+  /// 打开仅筛选 PDF / Word 文档的系统文件选择器，便于在「最近」中快速选中微信 / QQ 群文件
+  static Future<PickedAttachment?> pickDocument() =>
+      _pickFile(documentsOnly: true);
+
+  static Future<PickedAttachment?> _pickFile({bool documentsOnly = false}) async {
+    final res = await _channel.invokeMapMethod<Object?, Object?>(
+      'pickFile',
+      documentsOnly ? const {'documentsOnly': true} : null,
+    );
     if (res == null) return null;
     final path = res['path']?.toString().trim() ?? '';
     final name = res['name']?.toString().trim() ?? '';

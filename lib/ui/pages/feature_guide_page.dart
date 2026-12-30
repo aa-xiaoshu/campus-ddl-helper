@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/brand.dart';
 import '../../core/theme.dart';
 
-/// 简短直观的 30 秒功能介绍与上手技巧页，突出容易被忽略的微信/QQ 划词与文件直达入口。
+/// 简短直观的 30 秒功能介绍与上手技巧页，突出微信/QQ 群通知、截屏分享与文档直达入口。
 class FeatureGuidePage extends StatelessWidget {
   const FeatureGuidePage({super.key});
 
@@ -56,10 +56,10 @@ class FeatureGuidePage extends StatelessWidget {
             badge: '推荐必看',
             title: '1. 微信 / QQ 群消息与文件直达导入',
             bullets: const [
-              '群里文字通知：双击或长按选中文字 → 悬浮条点「导入高校DDL」（若没看到就点右侧 ⋮），一步提取截止时间。',
-              '考表 / 截图：点开图片 → 右下角「…」→「用其他应用打开」→ 选「高校 DDL 助手」，直接离线识图建卡。',
-              'PDF / Word 作业文件：在微信/QQ 点开群文件 →「用其他应用打开」→ 选本应用，自动提取内容并把原文件挂成附件。',
-              '注：微信自带「转发」仅限转给微信好友，所有外部 App 都通过上面两条入口进入。',
+              '群文字通知：长按消息点「复制」→ 切到本应用「记一条 → 粘贴文字」点「粘贴」（分开多条发的通知，可再复制下一条点「+ 追加下一条」自动合在一起解析）。',
+              '多条聊天记录 / 考表截图：直接把老师发的几条消息一屏截下来 → 点截屏左下角「分享」（或图库分享）→ 选「高校 DDL 助手」。',
+              'PDF / Word 群文件：在微信/QQ 点开文件 → 右上角「…」→「用其他应用打开」→ 选「高校 DDL 助手」，自动解析内容并挂为附件。',
+              'QQ / 浏览器 / 备忘录划词：选中通知文字后，系统悬浮条也支持直接点「导入高校DDL」（若被折叠点右侧 ⋮）。',
             ],
           ),
           const SizedBox(height: 10),
