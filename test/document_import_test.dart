@@ -40,6 +40,9 @@ class _MemDb extends LocalDatabase {
   Future<List<GradeItem>> getAllGrades() async => const [];
 
   @override
+  Future<void> clearChaoxingCachedScores() async {}
+
+  @override
   Future<List<CourseFileItem>> getCourseFiles(String courseId) async =>
       const [];
 
@@ -599,6 +602,130 @@ void main() {
     expect(db.savedTasks.first.deadline, DateTime(2027, 1, 15, 23, 59));
     expect(db.savedTasks.first.attachmentPath, pdfPath);
     expect(db.savedTasks.first.attachmentName, pdfName);
+    expect(deletedPaths, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Opening a shared .pdf via HomeShell lets user attach it directly to an existing synced task without creating a duplicate task',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(360, 780);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    const pdfPath = '/data/user/0/app/files/attachments/1798_review.pdf';
+    const pdfName = '计网实验补充要求.pdf';
+    final deletedPaths = <String>[];
+
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(shareChannel, (call) async {
+      if (call.method == 'getInitialShare') {
+        return {
+          'type': 'document',
+          'path': pdfPath,
+          'name': pdfName,
+          'source': 'view',
+        };
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(attachmentChannel, (call) async {
+      if (call.method == 'renderPdfPages') {
+        return {'pages': const <String>[], 'pageCount': 1};
+      }
+      if (call.method == 'deletePrivateFile') {
+        final p = (call.arguments as Map?)?['path']?.toString();
+        if (p != null) deletedPaths.add(p);
+        return true;
+      }
+      return null;
+    });
+
+    final now = DateTime.now();
+    final db = _MemDb();
+    db.savedTasks.addAll([
+      TaskItem(
+        id: 'chaoxing:work:101:202',
+        title: '计算机网络实验三报告',
+        kind: TaskKind.assignment,
+        source: TaskSource.chaoxing,
+        status: TaskStatus.pending,
+        courseName: '计算机网络',
+        deadline: now.add(const Duration(days: 2)),
+        updatedAt: now,
+      ),
+      TaskItem(
+        id: 'local:exam_1',
+        title: '线性代数期末考试',
+        kind: TaskKind.exam,
+        source: TaskSource.manual,
+        status: TaskStatus.pending,
+        courseName: '线性代数',
+        deadline: now.add(const Duration(days: 5)),
+        attachmentPath: '/old/existing.pdf',
+        attachmentName: '旧提纲.pdf',
+        updatedAt: now,
+      ),
+    ]);
+
+    final controller = AppController(
+      database: db,
+      sessionStore: _MemSessionStore(),
+      cloudAiService: _SpyCloudAi(),
+    );
+    await controller.initialize();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildAppTheme(),
+        home: HomeShell(controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('已带入文件：$pdfName'), findsOneWidget);
+    expect(find.text('挂到已有'), findsOneWidget);
+
+    await tester.tap(find.text('挂到已有'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('选择要挂载附件的待办'), findsOneWidget);
+    expect(find.text('已有附件，点击替换'), findsOneWidget);
+
+    // 搜索过滤并点选学习通同步的已有任务（限定在顶部选择弹窗内查找，避免与底层待办页卡片重名）
+    final pickerSheet = find.byType(BottomSheet).last;
+    await tester.enterText(
+      find.descendant(
+        of: pickerSheet,
+        matching: find.byType(TextField),
+      ),
+      '计算机网络',
+    );
+    await tester.pumpAndSettle();
+    final matchedInPicker = find.descendant(
+      of: pickerSheet,
+      matching: find.text('计算机网络实验三报告'),
+    );
+    expect(matchedInPicker, findsOneWidget);
+    expect(
+      find.descendant(
+        of: pickerSheet,
+        matching: find.text('线性代数期末考试'),
+      ),
+      findsNothing,
+    );
+
+    await tester.tap(matchedInPicker);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 3));
+
+    // 原任务获得附件，且未新建任何重复任务，原文件未被清理
+    expect(db.savedTasks.length, 2);
+    final updated = db.savedTasks
+        .firstWhere((t) => t.id == 'chaoxing:work:101:202');
+    expect(updated.attachmentPath, pdfPath);
+    expect(updated.attachmentName, pdfName);
     expect(deletedPaths, isEmpty);
     expect(tester.takeException(), isNull);
   });

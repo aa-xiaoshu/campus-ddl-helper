@@ -72,11 +72,15 @@ class AiNoticeExtractor {
     final dateStr =
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
     final weekday = '周${_weekdays[now.weekday - 1]}';
+    final yearRule = now.month >= 10
+        ? '4. 跨年规则：当前为 ${now.year} 年 ${now.month} 月，若图中或通知仅写月日（如“1月5日”“01-08”）而未写年份，次年初（1~3月）日期的年份必须填 ${now.year + 1} 年（如 "${now.year + 1}-01-05"），严禁输出 ${now.year} 或 2023/2024/2025 等过去年份！\n'
+        : '4. 年份规则：当前为 ${now.year} 年，若图中或通知仅写月日而未写年份，默认使用 ${now.year} 年，严禁输出 2023/2024/2025 等过去年份。\n';
     return '你是中国高校学习待办整理助手。当前日期是 $dateStr（$weekday）。\n'
         '硬性要求：\n'
         '1. 所有输出必须全部使用【标准中国大陆简体中文】，严禁输出任何繁体字、异体字、乱码或无意义符号。\n'
         '2. 看不清或图中没有的字段直接填 null，严禁瞎猜或编造内容。\n'
-        '3. 只返回一个合法 JSON 数组，不要输出任何额外解释或客套话。\n\n'
+        '3. 只返回一个合法 JSON 数组，不要输出任何额外解释或客套话。\n'
+        '$yearRule\n'
         '数组每条对象字段：\n'
         '- "title": 6~18字简体中文精简标题（去掉“各位同学”“麻烦大家”“请于”等客套词）\n'
         '- "kind": "assignment"（作业/实验/报告）或 "exam"（考试/测验/答辩）或 "manual"（其他待办）\n'
@@ -105,6 +109,7 @@ class AiNoticeExtractor {
   static List<ParsedTaskDraft> parseAiResponseToDrafts(
     String rawOutput, {
     DateTime? now,
+    String? sourceText,
   }) {
     final refNow = now ?? DateTime.now();
     var cleaned = rawOutput.trim();
@@ -184,7 +189,11 @@ class AiNoticeExtractor {
       final seat = _cleanNullableString(m['seat'] ?? m['seatNumber']);
       final note = _cleanNullableString(m['note']);
       final deadlineRaw = _cleanNullableString(m['deadline'] ?? m['time']);
-      final deadline = _parseDeadline(deadlineRaw, refNow: refNow);
+      final deadline = _parseDeadline(
+        deadlineRaw,
+        refNow: refNow,
+        sourceText: sourceText,
+      );
 
       drafts.add(
         ParsedTaskDraft(
@@ -233,27 +242,113 @@ class AiNoticeExtractor {
     return s;
   }
 
-  static DateTime? _parseDeadline(String? raw, {required DateTime refNow}) {
+  static DateTime? _parseDeadline(
+    String? raw, {
+    required DateTime refNow,
+    String? sourceText,
+  }) {
     if (raw == null || raw.isEmpty) return null;
     final normalized = raw.replaceAll('/', '-').replaceAll('.', '-').trim();
 
     final fullMatch = RegExp(
-      r'(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2}))?',
+      r'(\d{4})\s*[-年]\s*(\d{1,2})\s*[-月]\s*(\d{1,2})(?:(?:\s*[日号]\s*|[T\s]+)(\d{1,2})\s*[:：]\s*(\d{2})|(?:\s*[日号])?)',
     ).firstMatch(normalized);
     if (fullMatch != null) {
       final year = int.parse(fullMatch.group(1)!);
       final month = int.parse(fullMatch.group(2)!);
       final day = int.parse(fullMatch.group(3)!);
-      final hour =
+      final rawHour =
           fullMatch.group(4) != null ? int.parse(fullMatch.group(4)!) : 23;
-      final minute =
+      final rawMinute =
           fullMatch.group(5) != null ? int.parse(fullMatch.group(5)!) : 59;
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        return DateTime(year, month, day, hour.clamp(0, 23), minute.clamp(0, 59));
+      final int hour;
+      final int minute;
+      if (rawHour == 24 && rawMinute == 0) {
+        hour = 23;
+        minute = 59;
+      } else {
+        hour = rawHour.clamp(0, 23);
+        minute = rawMinute.clamp(0, 59);
+      }
+
+      final parsed = _checkedDate(year, month, day, hour, minute);
+      if (parsed == null) return null;
+
+      // 硬兜底：若原文并未显式写出该年月，且模型输出了明显陈旧的过去日期（> 150 天前，
+      // 典型如训练语料年份幻觉 2024-01-05 或 12 月末漏跨年输出 2026-01-05），
+      // 自动以 refNow 为基准重新解析正确年份，彻底杜绝“逾期1091天”类错误。
+      final explicitlyMentioned = _sourceExplicitlyMentionsYearMonth(
+        sourceText,
+        year,
+        month,
+        day,
+      );
+      if (!explicitlyMentioned &&
+          parsed.isBefore(refNow.subtract(const Duration(days: 150)))) {
+        return _reResolveStaleYear(refNow, month, day, hour, minute);
+      }
+      return parsed;
+    }
+
+    final direct = ChineseNoticeParser.extractDateTime(raw, refNow);
+    if (direct != null) return direct;
+    final fallback = ChineseNoticeParser.parseMultiLineText(raw, now: refNow);
+    return fallback.isNotEmpty ? fallback.first.deadline : null;
+  }
+
+  static DateTime? _checkedDate(int y, int m, int d, int h, int min) {
+    if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+    final date = DateTime(y, m, d, h, min);
+    return date.month == m && date.day == d ? date : null;
+  }
+
+  static bool _sourceExplicitlyMentionsYearMonth(
+    String? sourceText,
+    int year,
+    int month,
+    int day,
+  ) {
+    if (sourceText == null || sourceText.isEmpty) return false;
+    final mNoPad = '$month';
+    final mPad = month.toString().padLeft(2, '0');
+    final mPattern = mNoPad == mPad ? mPad : '(?:$mPad|$mNoPad)';
+    if (RegExp('(?<!\\d)$year\\s*[-/.年]\\s*$mPattern(?!\\d)')
+        .hasMatch(sourceText)) {
+      return true;
+    }
+    final compact = '$year$mPad${day.toString().padLeft(2, '0')}';
+    return sourceText.contains(compact);
+  }
+
+  static DateTime? _reResolveStaleYear(
+    DateTime refNow,
+    int month,
+    int day,
+    int hour,
+    int minute,
+  ) {
+    final pastThreshold = refNow.subtract(const Duration(days: 60));
+
+    // 若当前在年初（1~2月）且目标月日在 11~12 月，优先落到去年末（最近 60 天内）
+    if (refNow.month <= 2 && month >= 11) {
+      final prevYearDate =
+          _checkedDate(refNow.year - 1, month, day, hour, minute);
+      if (prevYearDate != null && !prevYearDate.isBefore(pastThreshold)) {
+        return prevYearDate;
       }
     }
 
-    final fallback = ChineseNoticeParser.parseMultiLineText(raw, now: refNow);
-    return fallback.isNotEmpty ? fallback.first.deadline : null;
+    final sameYear = _checkedDate(refNow.year, month, day, hour, minute);
+    if (sameYear == null) {
+      final nextYear = _checkedDate(refNow.year + 1, month, day, hour, minute);
+      if (nextYear != null && !nextYear.isBefore(pastThreshold)) {
+        return nextYear;
+      }
+      return null;
+    }
+    if (sameYear.isBefore(pastThreshold)) {
+      return _checkedDate(refNow.year + 1, month, day, hour, minute);
+    }
+    return sameYear;
   }
 }

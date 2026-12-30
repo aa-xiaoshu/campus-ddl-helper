@@ -9,17 +9,80 @@ import '../../services/exam_week_helper.dart';
 import '../../services/local_attachment_service.dart';
 import '../widgets/add_task_sheet.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/hidden_items_sheet.dart';
+
+class _ExamUndoAction {
+  const _ExamUndoAction({
+    required this.label,
+    required this.undo,
+  });
+
+  final String label;
+  final Future<void> Function() undo;
+}
 
 /// 考试周专属视图：
 /// - 汇总全部考试（支持手动、识图导入及平台同步），按开考日期时间轴排布；
 /// - 自动检测考试时间冲突（< 2 小时重叠即高亮告警）；
-/// - 展示考场、座位号、精准倒计时、每科复习进度（0~100%）与复习资料附件一键打开。
-class ExamWeekPage extends StatelessWidget {
+/// - 展示考场、座位号、精准倒计时、每科复习进度（0~100%）与复习资料附件一键打开；
+/// - 内置页面级撤销栈（最多保留 20 步），支持一键撤销标记已考完、进度修改、隐藏、删除、编辑与移除资料。
+class ExamWeekPage extends StatefulWidget {
   const ExamWeekPage({super.key, required this.controller});
 
   final AppController controller;
 
+  @override
+  State<ExamWeekPage> createState() => _ExamWeekPageState();
+}
+
+class _ExamWeekPageState extends State<ExamWeekPage> {
   static const _weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+  static const int _maxUndoStack = 20;
+
+  final List<_ExamUndoAction> _undoStack = [];
+  bool _isUndoing = false;
+
+  AppController get controller => widget.controller;
+
+  void _pushUndo(_ExamUndoAction action) {
+    if (!mounted) return;
+    setState(() {
+      _undoStack.add(action);
+      if (_undoStack.length > _maxUndoStack) {
+        _undoStack.removeAt(0);
+      }
+    });
+  }
+
+  Future<void> _performUndo() async {
+    if (_isUndoing || _undoStack.isEmpty) return;
+    final action = _undoStack.removeLast();
+    _isUndoing = true;
+    if (mounted) setState(() {});
+    try {
+      await action.undo();
+      if (mounted) {
+        showAppToast(context, '已撤销：${action.label}');
+      }
+    } catch (e) {
+      if (mounted) {
+        showAppToast(context, '撤销失败：$e');
+      }
+    } finally {
+      _isUndoing = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  TaskItem? _findExamById(String id) {
+    for (final t in controller.visibleExamTasks) {
+      if (t.id == id) return t;
+    }
+    for (final t in controller.hiddenTasks) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
 
   void _openAddExamSheet(BuildContext context, {int tabIndex = 0}) {
     showModalBottomSheet<void>(
@@ -35,6 +98,173 @@ class ExamWeekPage extends StatelessWidget {
         initialKind: TaskKind.exam,
       ),
     );
+  }
+
+  void _openHiddenSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => HiddenItemsSheet(controller: controller),
+    );
+  }
+
+  Future<void> _handleToggleDone(TaskItem exam) async {
+    final wasDone = exam.status.isDone;
+    await controller.toggleTaskDone(exam);
+    final label = wasDone ? '恢复待考「${exam.title}」' : '标记「${exam.title}」已考完';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () async {
+          final current = _findExamById(exam.id) ??
+              exam.copyWith(
+                status: wasDone ? TaskStatus.pending : TaskStatus.completed,
+              );
+          if (current.status.isDone != wasDone) {
+            await controller.toggleTaskDone(current);
+          }
+        },
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        wasDone ? '已恢复待考「${exam.title}」' : '已标记「${exam.title}」已考完',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
+  }
+
+  Future<void> _handleSetProgress(TaskItem exam, int nextProgress) async {
+    final prevProgress = controller.examReviewProgressFor(exam.id);
+    if (prevProgress == nextProgress) return;
+    await controller.setExamReviewProgress(exam.id, nextProgress);
+    final label = '「${exam.title}」进度设为 $nextProgress%';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () => controller.setExamReviewProgress(exam.id, prevProgress),
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        '「${exam.title}」复习进度已设为 $nextProgress%',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
+  }
+
+  Future<void> _handleHideExam(TaskItem exam) async {
+    await controller.setTaskHidden(exam, true);
+    final label = '隐藏「${exam.title}」';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () async {
+          final latest = _findExamById(exam.id) ?? exam;
+          await controller.setTaskHidden(latest, false);
+        },
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        '已隐藏「${exam.title}」',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
+  }
+
+  Future<void> _handleDeleteLocalExam(TaskItem exam) async {
+    if (!exam.id.startsWith('local:')) return;
+    final prevExam = exam;
+    final prevProgress = controller.examReviewProgressFor(exam.id);
+    await controller.deleteLocalTask(exam);
+    final label = '删除「${prevExam.title}」';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () async {
+          final hasValidAttachment = prevExam.hasAttachment &&
+              File(prevExam.attachmentPath!).existsSync();
+          final restored = hasValidAttachment
+              ? prevExam
+              : prevExam.copyWith(clearAttachment: true);
+          await controller.updateLocalTask(restored);
+          if (prevProgress > 0) {
+            await controller.setExamReviewProgress(prevExam.id, prevProgress);
+          }
+        },
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        '已删除「${prevExam.title}」',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
+  }
+
+  Future<void> _handleRemoveAttachment(TaskItem exam) async {
+    if (!exam.hasAttachment) return;
+    final prevPath = exam.attachmentPath!;
+    final prevName = exam.attachmentName!;
+    await controller.setTaskAttachment(exam);
+    final label = '移除「${exam.title}」资料';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () async {
+          final current = _findExamById(exam.id) ?? exam;
+          await controller.setTaskAttachment(
+            current,
+            attachmentPath: prevPath,
+            attachmentName: prevName,
+          );
+        },
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        '已移除复习资料「$prevName」',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
+  }
+
+  Future<void> _handleEditLocalExam(TaskItem exam) async {
+    if (!exam.id.startsWith('local:')) return;
+    final prevExam = exam;
+    final updated = await showModalBottomSheet<TaskItem>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _EditLocalExamSheet(exam: exam),
+    );
+    if (updated == null) return;
+    await controller.updateLocalTask(updated);
+    final label = '编辑「${updated.title}」';
+    _pushUndo(
+      _ExamUndoAction(
+        label: label,
+        undo: () => controller.updateLocalTask(prevExam),
+      ),
+    );
+    if (mounted) {
+      showAppToast(
+        context,
+        '已更新「${updated.title}」',
+        actionLabel: '撤销',
+        onAction: _performUndo,
+      );
+    }
   }
 
   String _formatDateHeader(DateTime dt, DateTime now) {
@@ -71,6 +301,9 @@ class ExamWeekPage extends StatelessWidget {
           for (final c in conflicts) ...[c.first.id, c.second.id],
         };
         final nextCountdown = ExamWeekHelper.nextExamCountdown(pendingExams, now);
+        final hiddenExamCount = controller.hiddenTasks
+            .where((t) => t.kind == TaskKind.exam)
+            .length;
 
         // 按日期分组待考科目
         final groupedPending = <String, List<TaskItem>>{};
@@ -113,10 +346,44 @@ class ExamWeekPage extends StatelessWidget {
           appBar: AppBar(
             title: const Text('考试周'),
             actions: [
+              if (_undoStack.isNotEmpty)
+                Tooltip(
+                  message: '撤销上一步',
+                  child: TextButton.icon(
+                    key: const Key('exam_week_appbar_undo'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      minimumSize: const Size(0, 36),
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: _isUndoing ? null : _performUndo,
+                    icon: const Icon(Icons.undo_rounded, size: 17),
+                    label: const Text('撤销', style: TextStyle(fontSize: 12.5)),
+                  ),
+                ),
+              if (hiddenExamCount > 0)
+                TextButton.icon(
+                  key: const Key('exam_week_appbar_hidden'),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 36),
+                    visualDensity: VisualDensity.compact,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => _openHiddenSheet(context),
+                  icon: const Icon(Icons.visibility_off_outlined, size: 15.5),
+                  label: Text(
+                    '已隐藏($hiddenExamCount)',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
               TextButton.icon(
                 style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 36),
                   visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: () => _openAddExamSheet(context, tabIndex: 2),
                 icon: const Icon(Icons.document_scanner_outlined, size: 17),
@@ -298,19 +565,11 @@ class ExamWeekPage extends StatelessWidget {
                   for (final exam in entry.value)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
-                      child: _ExamWeekCard(
+                      child: _buildExamCard(
+                        context,
                         exam: exam,
                         now: now,
                         hasConflict: conflictIds.contains(exam.id),
-                        reviewProgress:
-                            controller.examReviewProgressFor(exam.id),
-                        onSetProgress: (p) =>
-                            controller.setExamReviewProgress(exam.id, p),
-                        onToggleDone: () => controller.toggleTaskDone(exam),
-                        onAttachFile: () => _pickAndAttach(context, exam),
-                        onOpenFile: () => _openAttachment(context, exam),
-                        onRemoveFile: () =>
-                            controller.setTaskAttachment(exam),
                       ),
                     ),
                 ],
@@ -329,19 +588,11 @@ class ExamWeekPage extends StatelessWidget {
                   for (final exam in untimedPending)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
-                      child: _ExamWeekCard(
+                      child: _buildExamCard(
+                        context,
                         exam: exam,
                         now: now,
                         hasConflict: false,
-                        reviewProgress:
-                            controller.examReviewProgressFor(exam.id),
-                        onSetProgress: (p) =>
-                            controller.setExamReviewProgress(exam.id, p),
-                        onToggleDone: () => controller.toggleTaskDone(exam),
-                        onAttachFile: () => _pickAndAttach(context, exam),
-                        onOpenFile: () => _openAttachment(context, exam),
-                        onRemoveFile: () =>
-                            controller.setTaskAttachment(exam),
                       ),
                     ),
                 ],
@@ -360,19 +611,11 @@ class ExamWeekPage extends StatelessWidget {
                   for (final exam in doneExams)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
-                      child: _ExamWeekCard(
+                      child: _buildExamCard(
+                        context,
                         exam: exam,
                         now: now,
                         hasConflict: false,
-                        reviewProgress:
-                            controller.examReviewProgressFor(exam.id),
-                        onSetProgress: (p) =>
-                            controller.setExamReviewProgress(exam.id, p),
-                        onToggleDone: () => controller.toggleTaskDone(exam),
-                        onAttachFile: () => _pickAndAttach(context, exam),
-                        onOpenFile: () => _openAttachment(context, exam),
-                        onRemoveFile: () =>
-                            controller.setTaskAttachment(exam),
                       ),
                     ),
                 ],
@@ -425,6 +668,29 @@ class ExamWeekPage extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+
+  Widget _buildExamCard(
+    BuildContext context, {
+    required TaskItem exam,
+    required DateTime now,
+    required bool hasConflict,
+  }) {
+    final isLocal = exam.id.startsWith('local:');
+    return _ExamWeekCard(
+      exam: exam,
+      now: now,
+      hasConflict: hasConflict,
+      reviewProgress: controller.examReviewProgressFor(exam.id),
+      onSetProgress: (p) => _handleSetProgress(exam, p),
+      onToggleDone: () => _handleToggleDone(exam),
+      onHide: () => _handleHideExam(exam),
+      onEditLocal: isLocal ? () => _handleEditLocalExam(exam) : null,
+      onDeleteLocal: isLocal ? () => _handleDeleteLocalExam(exam) : null,
+      onAttachFile: () => _pickAndAttach(context, exam),
+      onOpenFile: () => _openAttachment(context, exam),
+      onRemoveFile: () => _handleRemoveAttachment(exam),
     );
   }
 
@@ -507,9 +773,12 @@ class _ExamWeekCard extends StatelessWidget {
     required this.reviewProgress,
     required this.onSetProgress,
     required this.onToggleDone,
+    required this.onHide,
     required this.onAttachFile,
     required this.onOpenFile,
     required this.onRemoveFile,
+    this.onEditLocal,
+    this.onDeleteLocal,
   });
 
   final TaskItem exam;
@@ -518,6 +787,9 @@ class _ExamWeekCard extends StatelessWidget {
   final int reviewProgress;
   final ValueChanged<int> onSetProgress;
   final VoidCallback onToggleDone;
+  final VoidCallback onHide;
+  final VoidCallback? onEditLocal;
+  final VoidCallback? onDeleteLocal;
   final VoidCallback onAttachFile;
   final VoidCallback onOpenFile;
   final VoidCallback onRemoveFile;
@@ -609,12 +881,77 @@ class _ExamWeekCard extends StatelessWidget {
                 ),
                 TextButton(
                   style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    minimumSize: const Size(0, 32),
                     visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: onToggleDone,
                   child: Text(isDone ? '恢复待考' : '已考完'),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: '更多操作',
+                  padding: const EdgeInsets.all(4),
+                  constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                  icon: const Icon(
+                    Icons.more_horiz_rounded,
+                    size: 20,
+                    color: AppPalette.inkSecondary,
+                  ),
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'edit':
+                        onEditLocal?.call();
+                        break;
+                      case 'hide':
+                        onHide();
+                        break;
+                      case 'delete':
+                        onDeleteLocal?.call();
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    if (onEditLocal != null)
+                      const PopupMenuItem<String>(
+                        value: 'edit',
+                        child: Row(
+                          children: [
+                            Icon(Icons.edit_outlined, size: 17),
+                            SizedBox(width: 8),
+                            Text('编辑考试'),
+                          ],
+                        ),
+                      ),
+                    const PopupMenuItem<String>(
+                      value: 'hide',
+                      child: Row(
+                        children: [
+                          Icon(Icons.visibility_off_outlined, size: 17),
+                          SizedBox(width: 8),
+                          Text('隐藏此考试'),
+                        ],
+                      ),
+                    ),
+                    if (onDeleteLocal != null)
+                      const PopupMenuItem<String>(
+                        value: 'delete',
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.delete_outline_rounded,
+                              size: 17,
+                              color: AppPalette.urgencyRed,
+                            ),
+                            SizedBox(width: 8),
+                            Text(
+                              '删除此考试',
+                              style: TextStyle(color: AppPalette.urgencyRed),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ),
@@ -781,6 +1118,246 @@ class _ExamWeekCard extends StatelessWidget {
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EditLocalExamSheet extends StatefulWidget {
+  const _EditLocalExamSheet({required this.exam});
+
+  final TaskItem exam;
+
+  @override
+  State<_EditLocalExamSheet> createState() => _EditLocalExamSheetState();
+}
+
+class _EditLocalExamSheetState extends State<_EditLocalExamSheet> {
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _courseCtrl;
+  late final TextEditingController _locationCtrl;
+  late final TextEditingController _seatCtrl;
+  late final TextEditingController _noteCtrl;
+  DateTime? _deadline;
+
+  @override
+  void initState() {
+    super.initState();
+    final e = widget.exam;
+    _titleCtrl = TextEditingController(text: e.title);
+    _courseCtrl = TextEditingController(text: e.courseName ?? '');
+    _locationCtrl = TextEditingController(text: e.location ?? '');
+    _seatCtrl = TextEditingController(text: e.seatNumber ?? '');
+    _noteCtrl = TextEditingController(text: e.note ?? '');
+    _deadline = e.deadline;
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _courseCtrl.dispose();
+    _locationCtrl.dispose();
+    _seatCtrl.dispose();
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  String _formatDateTime(DateTime dt) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${dt.year}-${two(dt.month)}-${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  Future<void> _pickDateTime() async {
+    final now = DateTime.now();
+    final pickedDate = await showDatePicker(
+      context: context,
+      initialDate: _deadline ?? now,
+      firstDate: now.subtract(const Duration(days: 365)),
+      lastDate: now.add(const Duration(days: 365 * 2)),
+    );
+    if (pickedDate == null || !mounted) return;
+    final pickedTime = await showTimePicker(
+      context: context,
+      initialTime: _deadline != null
+          ? TimeOfDay.fromDateTime(_deadline!)
+          : const TimeOfDay(hour: 9, minute: 0),
+    );
+    if (pickedTime == null || !mounted) return;
+    setState(() {
+      _deadline = DateTime(
+        pickedDate.year,
+        pickedDate.month,
+        pickedDate.day,
+        pickedTime.hour,
+        pickedTime.minute,
+      );
+    });
+  }
+
+  void _save() {
+    final title = _titleCtrl.text.trim();
+    if (title.isEmpty) {
+      showAppToast(context, '考试名称不能为空');
+      return;
+    }
+    final e = widget.exam;
+    final courseTrim = _courseCtrl.text.trim();
+    final locationTrim = _locationCtrl.text.trim();
+    final seatTrim = _seatCtrl.text.trim();
+    final noteTrim = _noteCtrl.text.trim();
+
+    final updated = TaskItem(
+      id: e.id,
+      title: title,
+      kind: e.kind,
+      source: e.source,
+      status: e.status,
+      courseId: e.courseId,
+      courseName: courseTrim.isEmpty ? null : courseTrim,
+      deadline: _deadline,
+      deadlineLabel: e.deadlineLabel,
+      location: locationTrim.isEmpty ? null : locationTrim,
+      seatNumber: seatTrim.isEmpty ? null : seatTrim,
+      note: noteTrim.isEmpty ? null : noteTrim,
+      externalUrl: e.externalUrl,
+      rawAnswerId: e.rawAnswerId,
+      attachmentPath: e.attachmentPath,
+      attachmentName: e.attachmentName,
+      isPinned: e.isPinned,
+      isHidden: e.isHidden,
+      updatedAt: DateTime.now(),
+    );
+    Navigator.pop(context, updated);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: AppPalette.hairline,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '编辑考试',
+                      style: TextStyle(
+                        fontSize: 16.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppPalette.inkPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close, size: 20),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _titleCtrl,
+                decoration: const InputDecoration(
+                  labelText: '考试名称',
+                  hintText: '例如：高等代数期末考试',
+                ),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _courseCtrl,
+                decoration: const InputDecoration(
+                  labelText: '课程名称（选填）',
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _pickDateTime,
+                      icon: const Icon(Icons.schedule_outlined, size: 17),
+                      label: Text(
+                        _deadline == null
+                            ? '设置开考时间'
+                            : '开考：${_formatDateTime(_deadline!)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  if (_deadline != null) ...[
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '清除开考时间',
+                      onPressed: () => setState(() => _deadline = null),
+                      icon: const Icon(Icons.close, size: 18),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: _locationCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '考场地点（选填）',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 2,
+                    child: TextField(
+                      controller: _seatCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '座位号（选填）',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _noteCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: '备注（选填）',
+                ),
+              ),
+              const SizedBox(height: 14),
+              FilledButton(
+                onPressed: _save,
+                style: FilledButton.styleFrom(
+                  backgroundColor: AppPalette.examViolet,
+                ),
+                child: const Text('保存修改'),
+              ),
+            ],
+          ),
         ),
       ),
     );

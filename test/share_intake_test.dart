@@ -145,9 +145,41 @@ void main() {
         expect(payload, isNotNull);
         expect(payload!.type, IncomingShareType.image);
         expect(payload.imagePath, '/data/user/0/app/cache/shared_inbox/share_1.png');
+        expect(payload.imagePaths, ['/data/user/0/app/cache/shared_inbox/share_1.png']);
         expect(payload.text, isNull);
         expect(payload.source, src);
       }
+    });
+
+    test('parses multi-image payloads (type: images) with backward-compatible imagePath', () {
+      final payload = IncomingSharePayload.fromMap({
+        'type': 'images',
+        'paths': [
+          ' /cache/shared_inbox/share_1.jpg ',
+          '',
+          '/cache/shared_inbox/share_2.png',
+          '/cache/shared_inbox/share_3.webp',
+        ],
+        'source': 'send_multiple',
+      });
+      expect(payload, isNotNull);
+      expect(payload!.type, IncomingShareType.image);
+      expect(payload.imagePaths, [
+        '/cache/shared_inbox/share_1.jpg',
+        '/cache/shared_inbox/share_2.png',
+        '/cache/shared_inbox/share_3.webp',
+      ]);
+      expect(payload.imagePath, '/cache/shared_inbox/share_1.jpg');
+      expect(payload.source, 'send_multiple');
+
+      expect(
+        IncomingSharePayload.fromMap({'type': 'images', 'paths': <String>[]}),
+        isNull,
+      );
+      expect(
+        IncomingSharePayload.fromMap({'type': 'images', 'paths': ['  ']}),
+        isNull,
+      );
     });
 
     test('rejects blank or unknown payloads', () {

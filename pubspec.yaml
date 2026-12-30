@@ -1,7 +1,7 @@
 name: campus_ddl
 description: 本地只读的大学生多平台作业 DDL、考试安排、任务点进度与成绩批阅聚合看板（Android 优先）。
 publish_to: 'none'
-version: 0.1.9+10
+version: 0.2.0+11
 
 environment:
   sdk: '>=3.4.0 <4.0.0'

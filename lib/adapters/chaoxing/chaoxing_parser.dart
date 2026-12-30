@@ -563,12 +563,12 @@ class ChaoxingParser {
       }
     }
 
-    // 2. 绝对日期：2026-12-30 23:59 或 12-30 23:59
+    // 2. 绝对日期：2026-12-30 23:59 或 2027.01.05 23:59
     final fullDate = RegExp(
-      r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?',
+      r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?',
     ).firstMatch(text);
     if (fullDate != null) {
-      return DateTime(
+      return _checkedDate(
         int.parse(fullDate.group(1)!),
         int.parse(fullDate.group(2)!),
         int.parse(fullDate.group(3)!),
@@ -577,15 +577,16 @@ class ChaoxingParser {
       );
     }
 
+    // 3. 无年份短日期：01-05 23:59 / 01/05 23:59 / 01.05 23:59（10~12月跨年到次年1~3月）
     final shortDate = RegExp(
-      r'(\d{1,2})[-/](\d{1,2})\s+(\d{1,2}):(\d{2})',
+      r'(\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{2})',
     ).firstMatch(text);
     if (shortDate != null) {
       final month = int.parse(shortDate.group(1)!);
       final day = int.parse(shortDate.group(2)!);
       var year = now.year;
-      if (now.month == 12 && month == 1) year += 1;
-      return DateTime(
+      if (now.month >= 10 && month <= 3) year += 1;
+      return _checkedDate(
         year,
         month,
         day,
@@ -594,7 +595,31 @@ class ChaoxingParser {
       );
     }
 
+    // 4. 中文无年份短日期：1月5日 23:59 / 01月05日
+    final cnShortDate = RegExp(
+      r'(\d{1,2})\s*月\s*(\d{1,2})(?:(?:\s*[日号]\s*|\s+)(\d{1,2})\s*[:：]\s*(\d{2})|(?:\s*[日号])?)',
+    ).firstMatch(text);
+    if (cnShortDate != null) {
+      final month = int.parse(cnShortDate.group(1)!);
+      final day = int.parse(cnShortDate.group(2)!);
+      var year = now.year;
+      if (now.month >= 10 && month <= 3) year += 1;
+      return _checkedDate(
+        year,
+        month,
+        day,
+        int.tryParse(cnShortDate.group(3) ?? '23') ?? 23,
+        int.tryParse(cnShortDate.group(4) ?? '59') ?? 59,
+      );
+    }
+
     return null;
+  }
+
+  static DateTime? _checkedDate(int y, int m, int d, int h, int min) {
+    if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+    final date = DateTime(y, m, d, h.clamp(0, 23), min.clamp(0, 59));
+    return date.month == m && date.day == d ? date : null;
   }
 
   static TaskStatus _mapStatus(String statusText) {

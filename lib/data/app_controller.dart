@@ -1547,4 +1547,21 @@ class AppController extends ChangeNotifier {
       onProgress: onProgress,
     );
   }
+
+  Future<List<ParsedTaskDraft>> extractWithCloudAiImages({
+    required List<String> imagePaths,
+    List<String>? fallbackOcrTexts,
+    String? fallbackOcrText,
+    void Function(String status)? onProgress,
+  }) async {
+    final key = await _sessionStore.readCloudAiKey() ?? '';
+    return _cloudAi.extractFromImages(
+      config: cloudAiConfig,
+      apiKey: key,
+      imagePaths: imagePaths,
+      fallbackOcrTexts: fallbackOcrTexts,
+      fallbackOcrText: fallbackOcrText,
+      onProgress: onProgress,
+    );
+  }
 }

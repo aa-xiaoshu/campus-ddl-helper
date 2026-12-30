@@ -4,6 +4,7 @@ import '../../core/models/course_file.dart';
 import '../../core/models/course_item.dart';
 import '../../core/models/grade_item.dart';
 import '../../core/models/task_item.dart';
+import '../../services/chinese_notice_parser.dart';
 
 class YuketangLogParseResult {
   const YuketangLogParseResult({
@@ -163,7 +164,7 @@ class YuketangParser {
 
       final coursewareId =
           (raw['courseware_id'] ?? raw['id'] ?? title.hashCode).toString();
-      final deadline = _parseDeadline(raw);
+      final deadline = _parseDeadline(raw, now);
 
       final isFinished = _isActivityFinished(raw);
       final rawScore = _extractScore(raw);
@@ -352,7 +353,7 @@ class YuketangParser {
   }
 
   /// 依次读取 `deadline` / `end_time` / `submit_end_time`，同时兼容秒级、毫秒级时间戳及日期字符串
-  static DateTime? _parseDeadline(Map<String, dynamic> raw) {
+  static DateTime? _parseDeadline(Map<String, dynamic> raw, DateTime now) {
     for (final key in const ['deadline', 'end_time', 'submit_end_time']) {
       final v = raw[key];
       if (v == null) continue;
@@ -367,6 +368,8 @@ class YuketangParser {
         }
         final parsed = DateTime.tryParse(trimmed.replaceFirst(' ', 'T'));
         if (parsed != null) return parsed;
+        final fallback = ChineseNoticeParser.extractDateTime(trimmed, now);
+        if (fallback != null) return fallback;
         continue;
       }
       final numeric = _toInt(v);

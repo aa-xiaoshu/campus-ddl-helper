@@ -37,7 +37,7 @@ class ZhihuishuParser {
     r'还有\s*(\d+)\s*天(?:\s*(\d+)\s*(?:小时|时))?\s*(?:截止|结束)',
   );
   static final _dateTokenRegex = RegExp(
-    r'(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|(?<!\d)\d{1,2}[-/.]\d{1,2}(?!\d))(?:\s+\d{1,2}\s*[:：]\s*\d{2})?',
+    r'(?:20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}[日号]?|\d{1,2}月\d{1,2}[日号]?|(?<!\d)\d{1,2}[-/.]\d{1,2}(?!\d))(?:\s+\d{1,2}\s*[:：]\s*\d{2})?',
   );
   static final _mdDotRegex = RegExp(r'(?<!\d)(\d{1,2})\.(\d{1,2})(?!\d)');
 
@@ -321,8 +321,9 @@ class ZhihuishuParser {
         final minute =
             hhmm != null ? (int.tryParse(hhmm.group(2)!) ?? 59) : 59;
         var year = refNow.year;
-        if (refNow.month >= 11 && m <= 2) year += 1;
-        return DateTime(year, m, d, hour.clamp(0, 23), minute.clamp(0, 59));
+        if (refNow.month >= 10 && m <= 3) year += 1;
+        final dt = DateTime(year, m, d, hour.clamp(0, 23), minute.clamp(0, 59));
+        if (dt.month == m && dt.day == d) return dt;
       }
     }
 
@@ -342,8 +343,9 @@ class ZhihuishuParser {
         final minute =
             hhmm != null ? (int.tryParse(hhmm.group(2)!) ?? 59) : 59;
         var year = refNow.year;
-        if (refNow.month >= 11 && m <= 2) year += 1;
-        return DateTime(year, m, d, hour.clamp(0, 23), minute.clamp(0, 59));
+        if (refNow.month >= 10 && m <= 3) year += 1;
+        final dt = DateTime(year, m, d, hour.clamp(0, 23), minute.clamp(0, 59));
+        if (dt.month == m && dt.day == d) return dt;
       }
     }
     return null;

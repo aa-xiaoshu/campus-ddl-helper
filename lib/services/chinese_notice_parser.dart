@@ -1079,7 +1079,7 @@ class ChineseNoticeParser {
     int minute,
   ) {
     var year = now.year;
-    if (now.month >= 11 && month <= 2) {
+    if (now.month >= 10 && month <= 3) {
       year += 1;
     }
     return _checkedDate(year, month, day, hour, minute);

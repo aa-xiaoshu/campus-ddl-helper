@@ -42,11 +42,13 @@ class MainActivity : FlutterActivity() {
 
     private val documentExtensions = setOf("pdf", "docx", "doc")
     private val maxSharedDocumentBytes = 50L * 1024 * 1024
+    private val maxSharedImages = 9
 
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingPermResult: MethodChannel.Result? = null
     private var shareChannel: MethodChannel? = null
-    private var pendingInitialShare: Map<String, String>? = null
+    private var pendingInitialShare: Map<String, Any>? = null
+    private var shareFileSeq = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -219,7 +221,7 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun extractSharePayload(intent: Intent?): Map<String, String>? {
+    private fun extractSharePayload(intent: Intent?): Map<String, Any>? {
         if (intent == null) return null
         return when (intent.action) {
             Intent.ACTION_PROCESS_TEXT -> extractProcessTextPayload(intent)
@@ -311,7 +313,7 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
-    private fun extractMultipleSendPayload(intent: Intent): Map<String, String>? {
+    private fun extractMultipleSendPayload(intent: Intent): Map<String, Any>? {
         val intentType = intent.type?.lowercase().orEmpty()
         val uris = linkedSetOf<Uri>()
         getParcelableUriListExtra(intent, Intent.EXTRA_STREAM)?.forEach { uri ->
@@ -319,18 +321,33 @@ class MainActivity : FlutterActivity() {
         }
         extractUrisFromClipData(intent).forEach { uris.add(it) }
 
+        val copiedPaths = mutableListOf<String>()
         for (uri in uris) {
-            buildDocumentPayload(uri, intentType, "send_multiple")?.let { return it }
-            if (intentType.startsWith("image/") || isLikelyImageUri(uri, intentType)) {
+            if (copiedPaths.isEmpty()) {
+                buildDocumentPayload(uri, intentType, "send_multiple")?.let { return it }
+            }
+            if (copiedPaths.size < maxSharedImages &&
+                (intentType.startsWith("image/") || isLikelyImageUri(uri, intentType))
+            ) {
                 val copied = copySharedImageToInbox(uri, intentType)
                 if (copied != null) {
-                    return mapOf(
-                        "type" to "image",
-                        "path" to copied.absolutePath,
-                        "source" to "send_multiple",
-                    )
+                    copiedPaths.add(copied.absolutePath)
                 }
             }
+        }
+        if (copiedPaths.size == 1) {
+            return mapOf(
+                "type" to "image",
+                "path" to copiedPaths.first(),
+                "source" to "send_multiple",
+            )
+        }
+        if (copiedPaths.size > 1) {
+            return mapOf(
+                "type" to "images",
+                "paths" to copiedPaths,
+                "source" to "send_multiple",
+            )
         }
 
         val textParts = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
@@ -565,7 +582,7 @@ class MainActivity : FlutterActivity() {
 
             val resolvedMime = resolveImageMimeType(uri, fallbackMimeType)
             val ext = resolveImageExtension(uri, resolvedMime)
-            val dest = File(dir, "share_${System.currentTimeMillis()}$ext")
+            val dest = File(dir, "share_${System.currentTimeMillis()}_${++shareFileSeq}$ext")
 
             val inputStream = try {
                 contentResolver.openInputStream(uri)
@@ -736,9 +753,9 @@ class MainActivity : FlutterActivity() {
     private fun pruneSharedInbox(dir: File) {
         try {
             val files = dir.listFiles()?.filter { it.isFile } ?: return
-            if (files.size <= 20) return
+            if (files.size <= 30) return
             files.sortedBy { it.lastModified() }
-                .take(files.size - 20)
+                .take(files.size - 30)
                 .forEach { it.delete() }
         } catch (_: Exception) {
         }

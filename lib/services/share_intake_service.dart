@@ -5,13 +5,24 @@ enum IncomingShareType { text, image, document }
 class IncomingSharePayload {
   const IncomingSharePayload.text(this.text, {this.source})
       : type = IncomingShareType.text,
-        imagePath = null,
+        _singleImagePath = null,
+        _imagePaths = const [],
         documentPath = null,
         documentName = null;
 
-  const IncomingSharePayload.image(this.imagePath, {this.source})
+  const IncomingSharePayload.image(String? imagePath, {this.source})
       : type = IncomingShareType.image,
         text = null,
+        _singleImagePath = imagePath,
+        _imagePaths = const [],
+        documentPath = null,
+        documentName = null;
+
+  const IncomingSharePayload.images(List<String> imagePaths, {this.source})
+      : type = IncomingShareType.image,
+        text = null,
+        _singleImagePath = null,
+        _imagePaths = imagePaths,
         documentPath = null,
         documentName = null;
 
@@ -21,11 +32,13 @@ class IncomingSharePayload {
     this.source,
   })  : type = IncomingShareType.document,
         text = null,
-        imagePath = null;
+        _singleImagePath = null,
+        _imagePaths = const [];
 
   final IncomingShareType type;
   final String? text;
-  final String? imagePath;
+  final String? _singleImagePath;
+  final List<String> _imagePaths;
 
   /// 已复制到应用私有 attachments/ 的 PDF / Word 文件路径与原始文件名
   final String? documentPath;
@@ -33,6 +46,17 @@ class IncomingSharePayload {
 
   /// 来源动作标识（如 send / send_multiple / view / process_text）。
   final String? source;
+
+  /// 分享进来的全部图片本地路径（单图分享也会以单元素列表返回）。
+  List<String> get imagePaths {
+    if (_imagePaths.isNotEmpty) return _imagePaths;
+    final single = _singleImagePath;
+    if (single != null && single.isNotEmpty) return <String>[single];
+    return const [];
+  }
+
+  /// 首张图片路径（保留给单图调用方 100% 向后兼容）。
+  String? get imagePath => imagePaths.isEmpty ? null : imagePaths.first;
 
   static IncomingSharePayload? fromMap(Map<Object?, Object?>? raw) {
     if (raw == null) return null;
@@ -46,6 +70,17 @@ class IncomingSharePayload {
     if (type == 'image') {
       final path = raw['path']?.toString().trim() ?? '';
       return path.isEmpty ? null : IncomingSharePayload.image(path, source: source);
+    }
+    if (type == 'images') {
+      final rawPaths = raw['paths'];
+      if (rawPaths is! List) return null;
+      final paths = rawPaths
+          .map((e) => e?.toString().trim() ?? '')
+          .where((p) => p.isNotEmpty)
+          .toList(growable: false);
+      return paths.isEmpty
+          ? null
+          : IncomingSharePayload.images(paths, source: source);
     }
     if (type == 'document') {
       final path = raw['path']?.toString().trim() ?? '';

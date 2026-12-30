@@ -5,6 +5,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/local_attachment_service.dart';
+import '../pages/calendar_view_page.dart';
 import '../pages/exam_week_page.dart';
 import '../pages/feature_guide_page.dart';
 import '../pages/webview_launcher_page.dart';
@@ -171,21 +172,16 @@ class _AgendaPageState extends State<AgendaPage> {
             title: const Text(AppBrand.displayName),
             actions: [
               IconButton(
-                tooltip: '考试周视图',
+                tooltip: '日历视图',
                 onPressed: () {
-                  final onOpen = widget.onOpenExamWeek;
-                  if (onOpen != null) {
-                    onOpen();
-                  } else {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute<void>(
-                        builder: (_) => ExamWeekPage(controller: controller),
-                      ),
-                    );
-                  }
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => CalendarViewPage(controller: controller),
+                    ),
+                  );
                 },
-                icon: const Icon(Icons.event_note_outlined, size: 21),
+                icon: const Icon(Icons.calendar_month_outlined, size: 21),
               ),
               IconButton(
                 tooltip: _isSearching ? '关闭搜索' : '搜索待办',

@@ -83,11 +83,14 @@ class CloudAiService {
   CloudAiService({
     ChatCompletionInvoker? chatInvoker,
     Duration fallbackDelay = const Duration(milliseconds: 600),
+    Duration batchImageDelay = const Duration(milliseconds: 400),
   })  : _chatInvoker = chatInvoker,
-        _fallbackDelay = fallbackDelay;
+        _fallbackDelay = fallbackDelay,
+        _batchImageDelay = batchImageDelay;
 
   final ChatCompletionInvoker? _chatInvoker;
   final Duration _fallbackDelay;
+  final Duration _batchImageDelay;
 
   static const List<AiProviderPreset> presets = [
     AiProviderPreset(
@@ -349,6 +352,174 @@ class CloudAiService {
     }
 
     throw lastError ?? const CloudAiException('视觉模型调用失败，请稍后重试。');
+  }
+
+  /// 批量识别多张截图：
+  /// - 单张直接委托 [extractFromImage]，保证与既有测试/Spy 100% 兼容；
+  /// - 仅支持文本模型的预设（如 DeepSeek）直接把合并后的离线 OCR 原文一次交给 [extractFromText]；
+  /// - 多张图片按张串行调用 [extractFromImage]（兼容智谱 glm-4v-flash 单图及 4.5MB 请求体限制），
+  ///   每张之间留出短暂间隔并实时汇报进度，最后自动合并去重结果。
+  Future<List<ParsedTaskDraft>> extractFromImages({
+    required CloudAiConfig config,
+    required String apiKey,
+    required List<String> imagePaths,
+    List<String>? fallbackOcrTexts,
+    String? fallbackOcrText,
+    DateTime? now,
+    void Function(String status)? onProgress,
+  }) async {
+    final cleanedPaths = imagePaths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (cleanedPaths.isEmpty) {
+      final fallback = fallbackOcrText?.trim() ?? '';
+      if (fallback.isNotEmpty) {
+        return extractFromText(
+          config: config,
+          apiKey: apiKey,
+          text: fallback,
+          now: now,
+          onProgress: onProgress,
+        );
+      }
+      throw const CloudAiException('未选择任何图片。');
+    }
+
+    if (cleanedPaths.length == 1) {
+      final singleFallback = (fallbackOcrTexts != null &&
+              fallbackOcrTexts.isNotEmpty &&
+              fallbackOcrTexts.first.trim().isNotEmpty)
+          ? fallbackOcrTexts.first
+          : fallbackOcrText;
+      return extractFromImage(
+        config: config,
+        apiKey: apiKey,
+        imagePath: cleanedPaths.first,
+        fallbackOcrText: singleFallback,
+        now: now,
+        onProgress: onProgress,
+      );
+    }
+
+    if (!config.supportsDirectImage) {
+      final mergedFallback = (fallbackOcrText?.trim().isNotEmpty == true)
+          ? fallbackOcrText!.trim()
+          : (fallbackOcrTexts ?? const <String>[])
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .join('\n');
+      if (mergedFallback.isEmpty) {
+        throw const CloudAiException('当前所选模型仅支持纯文本，请先等待离线识图提取原文后再点击 AI 整理。');
+      }
+      return extractFromText(
+        config: config,
+        apiKey: apiKey,
+        text: mergedFallback,
+        now: now,
+        onProgress: onProgress,
+      );
+    }
+
+    final collected = <ParsedTaskDraft>[];
+    CloudAiException? lastError;
+    var succeededCount = 0;
+
+    for (var i = 0; i < cleanedPaths.length; i++) {
+      final index = i + 1;
+      onProgress?.call('正在云端识别第 $index/${cleanedPaths.length} 张…');
+      if (i > 0 && _batchImageDelay > Duration.zero) {
+        await Future<void>.delayed(_batchImageDelay);
+      }
+      final perImageFallback =
+          (fallbackOcrTexts != null && i < fallbackOcrTexts.length)
+              ? fallbackOcrTexts[i]
+              : null;
+      try {
+        final batch = await extractFromImage(
+          config: config,
+          apiKey: apiKey,
+          imagePath: cleanedPaths[i],
+          fallbackOcrText: perImageFallback,
+          now: now,
+          onProgress: (msg) =>
+              onProgress?.call('第 $index/${cleanedPaths.length} 张：$msg'),
+        );
+        succeededCount++;
+        collected.addAll(batch);
+      } on CloudAiException catch (e) {
+        if (_isFatalNonRetryable(e)) rethrow;
+        lastError = e;
+      }
+    }
+
+    if (succeededCount == 0 && lastError != null) {
+      throw lastError;
+    }
+    return deduplicateDrafts(collected);
+  }
+
+  /// 合并多张图片识别出的重复条目（同名同类型且时间接近 2 分钟内自动去重，并补齐缺失的考场/座位/备注）。
+  static List<ParsedTaskDraft> deduplicateDrafts(List<ParsedTaskDraft> drafts) {
+    String norm(String s) =>
+        s.trim().toLowerCase().replaceAll(RegExp(r'[\s\-_《》【】()（）]'), '');
+
+    final merged = <ParsedTaskDraft>[];
+    for (final incoming in drafts) {
+      final incomingTitle = norm(incoming.title);
+      if (incomingTitle.isEmpty) continue;
+
+      var matchedIdx = -1;
+      for (var i = 0; i < merged.length; i++) {
+        final existing = merged[i];
+        if (existing.kind != incoming.kind) continue;
+        if (norm(existing.title) != incomingTitle) continue;
+        final existingCourse = existing.courseName?.trim() ?? '';
+        final incomingCourse = incoming.courseName?.trim() ?? '';
+        if (existingCourse.isNotEmpty &&
+            incomingCourse.isNotEmpty &&
+            norm(existingCourse) != norm(incomingCourse)) {
+          continue;
+        }
+        final sameDeadline =
+            (existing.deadline == null && incoming.deadline == null) ||
+                (existing.deadline != null &&
+                    incoming.deadline != null &&
+                    existing.deadline!
+                            .difference(incoming.deadline!)
+                            .inMinutes
+                            .abs() <
+                        2);
+        if (sameDeadline) {
+          matchedIdx = i;
+          break;
+        }
+      }
+
+      if (matchedIdx < 0) {
+        merged.add(incoming);
+      } else {
+        final existing = merged[matchedIdx];
+        merged[matchedIdx] = ParsedTaskDraft(
+          title: existing.title,
+          kind: existing.kind,
+          courseName: (existing.courseName?.trim().isNotEmpty == true)
+              ? existing.courseName
+              : incoming.courseName,
+          deadline: existing.deadline ?? incoming.deadline,
+          location: (existing.location?.trim().isNotEmpty == true)
+              ? existing.location
+              : incoming.location,
+          seatNumber: (existing.seatNumber?.trim().isNotEmpty == true)
+              ? existing.seatNumber
+              : incoming.seatNumber,
+          note: (existing.note?.trim().isNotEmpty == true)
+              ? existing.note
+              : incoming.note,
+        );
+      }
+    }
+    return merged;
   }
 
   static bool _isFatalNonRetryable(CloudAiException e) {

@@ -56,11 +56,10 @@ class _HomeShellState extends State<HomeShell> {
         initialSharedText: payload.text,
       );
     } else if (payload.type == IncomingShareType.image &&
-        payload.imagePath != null &&
-        payload.imagePath!.isNotEmpty) {
+        payload.imagePaths.isNotEmpty) {
       _openAddSheet(
         initialTabIndex: 2,
-        initialSharedImagePath: payload.imagePath,
+        initialSharedImagePaths: payload.imagePaths,
       );
     } else if (payload.type == IncomingShareType.document &&
         payload.documentPath != null &&
@@ -77,6 +76,7 @@ class _HomeShellState extends State<HomeShell> {
     int initialTabIndex = 0,
     String? initialSharedText,
     String? initialSharedImagePath,
+    List<String>? initialSharedImagePaths,
     String? initialSharedDocumentPath,
     String? initialSharedDocumentName,
   }) async {
@@ -94,6 +94,7 @@ class _HomeShellState extends State<HomeShell> {
           initialTabIndex: initialTabIndex,
           initialSharedText: initialSharedText,
           initialSharedImagePath: initialSharedImagePath,
+          initialSharedImagePaths: initialSharedImagePaths,
           initialSharedDocumentPath: initialSharedDocumentPath,
           initialSharedDocumentName: initialSharedDocumentName,
         ),

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -20,10 +22,13 @@ class AddTaskSheet extends StatefulWidget {
     this.initialKind = TaskKind.assignment,
     this.initialSharedText,
     this.initialSharedImagePath,
+    this.initialSharedImagePaths,
     this.initialSharedDocumentPath,
     this.initialSharedDocumentName,
     this.ocrService,
+    this.imagePicker,
     this.imagePickerOverride,
+    this.multiImagePickerOverride,
   });
 
   final AppController controller;
@@ -31,10 +36,13 @@ class AddTaskSheet extends StatefulWidget {
   final TaskKind initialKind;
   final String? initialSharedText;
   final String? initialSharedImagePath;
+  final List<String>? initialSharedImagePaths;
   final String? initialSharedDocumentPath;
   final String? initialSharedDocumentName;
   final OfflineOcrService? ocrService;
+  final ImagePicker? imagePicker;
   final Future<String?> Function(ImageSource source)? imagePickerOverride;
+  final Future<List<String>> Function()? multiImagePickerOverride;
 
   @override
   State<AddTaskSheet> createState() => _AddTaskSheetState();
@@ -67,12 +75,15 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   bool _documentSavedToTask = false;
 
   // Tab 3: 识图 / 文档建卡（离线 OCR + 本地 PDF/Word 解析 + 可选免费视觉 API）
+  static const int _maxPickedImages = 9;
   late final OfflineOcrService _ocrService =
       widget.ocrService ?? OfflineOcrService();
   final _documentService = DocumentImportService();
-  final _imagePicker = ImagePicker();
+  late final ImagePicker _imagePicker = widget.imagePicker ?? ImagePicker();
   final _ocrRawTextCtrl = TextEditingController();
-  String? _pickedImagePath;
+  List<String> _pickedImagePaths = [];
+  final Map<String, List<String>> _ocrRowsByImagePath = {};
+  String? _documentFallbackImagePath;
   int _ocrJobSeq = 0;
   bool _isRunningOcr = false;
   String _ocrBusyLabel = '正在本地离线识图并还原表格行…';
@@ -100,10 +111,24 @@ class _AddTaskSheetState extends State<AddTaskSheet>
         if (mounted) _runLocalTextParse();
       });
     }
-    final sharedImg = widget.initialSharedImagePath?.trim();
-    if (sharedImg != null && sharedImg.isNotEmpty) {
+    final initialImages = <String>[
+      if (widget.initialSharedImagePaths != null)
+        ...widget.initialSharedImagePaths!
+            .map((p) => p.trim())
+            .where((p) => p.isNotEmpty),
+      if (widget.initialSharedImagePath != null &&
+          widget.initialSharedImagePath!.trim().isNotEmpty)
+        widget.initialSharedImagePath!.trim(),
+    ];
+    final uniqueInitialImages = <String>[];
+    for (final p in initialImages) {
+      if (!uniqueInitialImages.contains(p)) {
+        uniqueInitialImages.add(p);
+      }
+    }
+    if (uniqueInitialImages.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _runLocalOcrOnPath(sharedImg);
+        if (mounted) _runLocalOcrOnPaths(uniqueInitialImages, append: false);
       });
     }
     final sharedDocPath = widget.initialSharedDocumentPath?.trim();
@@ -184,6 +209,65 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     if (!_documentSavedToTask) {
       await LocalAttachmentService.deleteAttachmentFileIfPrivate(doc.path);
     }
+  }
+
+  List<TaskItem> _collectAttachableExistingTasks() {
+    final byId = <String, TaskItem>{};
+    for (final t in widget.controller.visibleAgendaTasks) {
+      byId[t.id] = t;
+    }
+    for (final t in widget.controller.visibleExamTasks) {
+      byId.putIfAbsent(t.id, () => t);
+    }
+    final list = byId.values.toList()
+      ..sort((a, b) {
+        if (a.status.isDone != b.status.isDone) {
+          return a.status.isDone ? 1 : -1;
+        }
+        if (a.deadline != null && b.deadline != null) {
+          return a.deadline!.compareTo(b.deadline!);
+        }
+        if (a.deadline != null) return -1;
+        if (b.deadline != null) return 1;
+        return b.updatedAt.compareTo(a.updatedAt);
+      });
+    return list;
+  }
+
+  Future<void> _pickExistingTaskForDocument() async {
+    final doc = _pickedDocument;
+    if (doc == null) return;
+    final candidates = _collectAttachableExistingTasks();
+    if (candidates.isEmpty) {
+      showAppToast(context, '当前还没有可挂载的已有待办，可直接新建一条');
+      return;
+    }
+
+    final chosen = await showModalBottomSheet<TaskItem>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppPalette.surfaceCard,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => _ExistingTaskPickerSheet(
+        documentName: doc.name,
+        tasks: candidates,
+      ),
+    );
+    if (chosen == null || !mounted) return;
+
+    await widget.controller.setTaskAttachment(
+      chosen,
+      attachmentPath: doc.path,
+      attachmentName: doc.name,
+    );
+    _documentSavedToTask = true;
+    if (!mounted) return;
+    if (Navigator.of(context).canPop()) {
+      Navigator.pop(context);
+    }
+    showAppToast(context, '已将「${doc.name}」挂到「${chosen.title}」');
   }
 
   Future<void> _saveManual() async {
@@ -299,18 +383,45 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     }
   }
 
-  Future<void> _runOfflineOcr(ImageSource source) async {
+  Future<List<String>> _pickGalleryImagePaths() async {
+    if (widget.multiImagePickerOverride != null) {
+      final list = await widget.multiImagePickerOverride!();
+      return list.map((p) => p.trim()).where((p) => p.isNotEmpty).toList();
+    }
+    if (widget.imagePickerOverride != null) {
+      final single = await widget.imagePickerOverride!(ImageSource.gallery);
+      final trimmed = single?.trim() ?? '';
+      return trimmed.isEmpty ? const <String>[] : <String>[trimmed];
+    }
     try {
-      final pickedPath = widget.imagePickerOverride != null
-          ? await widget.imagePickerOverride!(source)
-          : (await _imagePicker.pickImage(
-              source: source,
-              maxWidth: 1600,
-              imageQuality: 85,
-            ))
-              ?.path;
-      if (pickedPath == null || !mounted) return;
-      await _runLocalOcrOnPath(pickedPath);
+      final picked = await _imagePicker.pickMultiImage(
+        maxWidth: 1600,
+        imageQuality: 85,
+      );
+      return picked
+          .map((x) => x.path.trim())
+          .where((p) => p.isNotEmpty)
+          .toList();
+    } on UnimplementedError {
+      final single = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1600,
+        imageQuality: 85,
+      );
+      final trimmed = single?.path.trim() ?? '';
+      return trimmed.isEmpty ? const <String>[] : <String>[trimmed];
+    }
+  }
+
+  Future<void> _runOfflineOcrGallery({required bool append}) async {
+    if (append && _pickedImagePaths.length >= _maxPickedImages) {
+      showAppToast(context, '单次最多同时识别 $_maxPickedImages 张图片，可先移除部分图片');
+      return;
+    }
+    try {
+      final pickedPaths = await _pickGalleryImagePaths();
+      if (pickedPaths.isEmpty || !mounted) return;
+      await _runLocalOcrOnPaths(pickedPaths, append: append);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -319,33 +430,150 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     }
   }
 
-  /// 对指定本地图片路径执行 100% 本地离线 OCR（供相册选图与微信/QQ 分享直达共用，绝不自动上传云端）。
+  Future<void> _runOfflineOcrCamera() async {
+    try {
+      final pickedPath = widget.imagePickerOverride != null
+          ? await widget.imagePickerOverride!(ImageSource.camera)
+          : (await _imagePicker.pickImage(
+              source: ImageSource.camera,
+              maxWidth: 1600,
+              imageQuality: 85,
+            ))
+              ?.path;
+      final trimmed = pickedPath?.trim() ?? '';
+      if (trimmed.isEmpty || !mounted) return;
+      await _runLocalOcrOnPaths([trimmed], append: false);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _ocrError = '选图失败：$e';
+      });
+    }
+  }
+
+  /// 对指定的一张或多张本地图片执行 100% 本地离线 OCR（供相册多选、拍照与微信/QQ/相册多图分享共用，绝不自动上传云端）。
   /// 保留已带入的 PDF/Word 文档（_pickedDocument），方便打开文档后继续选截图识图并一并附带原文件。
-  Future<void> _runLocalOcrOnPath(String imagePath) async {
+  Future<void> _runLocalOcrOnPaths(
+    List<String> incomingPaths, {
+    required bool append,
+  }) async {
+    final cleanedIncoming = incomingPaths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (cleanedIncoming.isEmpty) return;
+
+    final nextPaths = append
+        ? List<String>.from(_pickedImagePaths)
+        : <String>[];
+    if (!append) {
+      _ocrRowsByImagePath.clear();
+    }
+
+    var truncated = false;
+    var newlyAdded = 0;
+    for (final p in cleanedIncoming) {
+      if (nextPaths.contains(p)) continue;
+      if (nextPaths.length >= _maxPickedImages) {
+        truncated = true;
+        break;
+      }
+      nextPaths.add(p);
+      newlyAdded++;
+    }
+
+    if (truncated && mounted) {
+      showAppToast(
+        context,
+        '单次最多同时识别 $_maxPickedImages 张图片，已保留前 $_maxPickedImages 张',
+      );
+    }
+    if (append && newlyAdded == 0) {
+      if (mounted && !truncated) {
+        showAppToast(context, '所选图片已在列表中');
+      }
+      return;
+    }
+
     final jobId = ++_ocrJobSeq;
-    _pickedImagePath = imagePath;
+    _pickedImagePaths = nextPaths;
+    final total = nextPaths.length;
     // 保存 Key 不表示授权上传新选中的图片。
     setState(() {
       _isRunningOcr = true;
-      _ocrBusyLabel = '正在本地离线识图并还原表格行…';
-      _ocrRawTextCtrl.clear();
-      _ocrDrafts = [];
+      _ocrBusyLabel = total > 1
+          ? '正在本地离线识别第 1/$total 张…'
+          : '正在本地离线识图并还原表格行…';
+      if (!append) {
+        _ocrRawTextCtrl.clear();
+        _ocrDrafts = [];
+      }
       _ocrStatus = null;
       _ocrError = null;
     });
+
+    Object? lastError;
+    var failedCount = 0;
     try {
-      final res = await _ocrService.recognizeImageFile(
-        imagePath,
-        defaultKind: _preferredDefaultKind,
-      );
+      for (var i = 0; i < nextPaths.length; i++) {
+        final path = nextPaths[i];
+        if (_ocrRowsByImagePath.containsKey(path)) continue;
+        if (total > 1 && mounted && jobId == _ocrJobSeq) {
+          setState(() {
+            _ocrBusyLabel = '正在本地离线识别第 ${i + 1}/$total 张…';
+          });
+        }
+        try {
+          final res = await _ocrService.recognizeImageFile(
+            path,
+            defaultKind: _preferredDefaultKind,
+          );
+          if (!mounted || jobId != _ocrJobSeq) return;
+          _ocrRowsByImagePath[path] = res.rawRows;
+        } catch (e) {
+          if (!mounted || jobId != _ocrJobSeq) return;
+          lastError = e;
+          failedCount++;
+          _ocrRowsByImagePath[path] = const <String>[];
+        }
+      }
+
       if (!mounted || jobId != _ocrJobSeq) return;
-      final joinedRaw = res.rawRows.join('\n').trim();
+
+      final mergedRows = <String>[];
+      for (final p in _pickedImagePaths) {
+        final rows = _ocrRowsByImagePath[p];
+        if (rows != null && rows.isNotEmpty) {
+          mergedRows.addAll(rows);
+        }
+      }
+      final joinedRaw = mergedRows.join('\n').trim();
       _ocrRawTextCtrl.text = joinedRaw;
 
+      if (failedCount == total && lastError != null) {
+        setState(() {
+          _ocrDrafts = [];
+          _ocrStatus = null;
+          _ocrError = '识图失败：$lastError';
+        });
+        return;
+      }
+
+      final drafts = joinedRaw.isEmpty
+          ? const <ParsedTaskDraft>[]
+          : ChineseNoticeParser.parseMultiLineText(
+              joinedRaw,
+              defaultKind: _preferredDefaultKind,
+            );
+
       setState(() {
-        _ocrDrafts = res.drafts.map((d) => _EditableDraft(draft: d)).toList();
-        _ocrStatus = '离线识图完成，共 ${res.drafts.length} 条（复杂图片可点下方「云端识别」）';
-        if (joinedRaw.isEmpty) {
+        _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+        _ocrStatus = total > 1
+            ? '已本地离线识别 $total 张图片，共 ${drafts.length} 条（复杂图片可点下方「云端识别」）'
+            : '离线识图完成，共 ${drafts.length} 条（复杂图片可点下方「云端识别」）';
+        if (failedCount > 0 && joinedRaw.isNotEmpty) {
+          _ocrError = '有 $failedCount 张图片离线识别异常，已保留其余图片结果。';
+        } else if (joinedRaw.isEmpty) {
           _ocrError = '离线 OCR 未识别到文字，建议点下方「云端识别」直接解析原图。';
         } else if (_ocrDrafts.isEmpty) {
           _ocrError = '已识别出原文，可点下方「云端识别」或微调原文后重解析。';
@@ -361,6 +589,56 @@ class _AddTaskSheetState extends State<AddTaskSheet>
         setState(() => _isRunningOcr = false);
       }
     }
+  }
+
+  void _removePickedImageAt(int index) {
+    if (index < 0 || index >= _pickedImagePaths.length) return;
+    final removed = _pickedImagePaths.removeAt(index);
+    _ocrRowsByImagePath.remove(removed);
+    if (_pickedImagePaths.isEmpty) {
+      setState(() {
+        _ocrRawTextCtrl.clear();
+        _ocrDrafts = [];
+        _ocrStatus = null;
+        _ocrError = null;
+      });
+      return;
+    }
+    final mergedRows = <String>[];
+    for (final p in _pickedImagePaths) {
+      final rows = _ocrRowsByImagePath[p];
+      if (rows != null && rows.isNotEmpty) {
+        mergedRows.addAll(rows);
+      }
+    }
+    final joinedRaw = mergedRows.join('\n').trim();
+    _ocrRawTextCtrl.text = joinedRaw;
+    final drafts = joinedRaw.isEmpty
+        ? const <ParsedTaskDraft>[]
+        : ChineseNoticeParser.parseMultiLineText(
+            joinedRaw,
+            defaultKind: _preferredDefaultKind,
+          );
+    setState(() {
+      _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
+      _ocrStatus = _pickedImagePaths.length > 1
+          ? '已保留 ${_pickedImagePaths.length} 张图片，共 ${drafts.length} 条'
+          : '离线识图完成，共 ${drafts.length} 条（复杂图片可点下方「云端识别」）';
+      _ocrError = joinedRaw.isEmpty
+          ? '剩余图片未识别到文字，可继续追加图片或点下方「云端识别」。'
+          : null;
+    });
+  }
+
+  void _clearPickedImages() {
+    setState(() {
+      _pickedImagePaths = [];
+      _ocrRowsByImagePath.clear();
+      _ocrRawTextCtrl.clear();
+      _ocrDrafts = [];
+      _ocrStatus = null;
+      _ocrError = null;
+    });
   }
 
   Future<void> _pickDocumentForImport() async {
@@ -396,7 +674,9 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     _pickedDocument = PickedAttachment(path: path, name: name);
     _attachDocumentOnImport = true;
     _documentSavedToTask = false;
-    _pickedImagePath = null;
+    _pickedImagePaths = [];
+    _ocrRowsByImagePath.clear();
+    _documentFallbackImagePath = null;
     if (_titleCtrl.text.trim().isEmpty) {
       _titleCtrl.text = DocumentImportService.titleFromFileName(name);
     }
@@ -423,7 +703,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       );
       if (!mounted || jobId != _ocrJobSeq) return;
       if (_pickedDocument?.path != path) return;
-      _pickedImagePath = extraction.firstPageImage;
+      _documentFallbackImagePath = extraction.firstPageImage;
       _ocrRawTextCtrl.text = extraction.rawText;
 
       final kindLabel = extraction.kind == ImportDocKind.pdf
@@ -458,15 +738,25 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       await _openAiSettings();
       return;
     }
-    if (_pickedImagePath == null && _ocrRawTextCtrl.text.trim().isEmpty) {
+    final targetImages = _pickedImagePaths.isNotEmpty
+        ? List<String>.from(_pickedImagePaths)
+        : (_documentFallbackImagePath != null &&
+                _documentFallbackImagePath!.trim().isNotEmpty
+            ? <String>[_documentFallbackImagePath!.trim()]
+            : const <String>[]);
+    if (targetImages.isEmpty && _ocrRawTextCtrl.text.trim().isEmpty) {
       showAppToast(context, '请先从相册选截图或拍照');
       return;
     }
     final config = widget.controller.cloudAiConfig;
     final supportsVision =
-        _pickedImagePath != null && config.supportsDirectImage;
+        targetImages.isNotEmpty && config.supportsDirectImage;
     final host = Uri.tryParse(config.effectiveBaseUrl)?.host ?? '';
-    final payload = supportsVision ? '所选图片及识别文字' : '当前识别文字';
+    final payload = supportsVision
+        ? (targetImages.length > 1
+            ? ' ${targetImages.length} 张图片及识别文字'
+            : '所选图片及识别文字')
+        : '当前识别文字';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -490,23 +780,41 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     setState(() {
       _isRunningOcr = true;
       _ocrBusyLabel = supportsVision
-          ? '正在将截图直传官方视觉模型精准解析…'
+          ? (targetImages.length > 1
+              ? '正在云端识别第 1/${targetImages.length} 张…'
+              : '正在将截图直传官方视觉模型精准解析…')
           : '正在调用云端模型整理识图原文…';
       _ocrStatus = null;
       _ocrError = null;
     });
     try {
       String? fallbackNote;
-      final rawDrafts = _pickedImagePath != null
-          ? await widget.controller.extractWithCloudAiImage(
-              imagePath: _pickedImagePath!,
+      final perImageFallbacks = targetImages
+          .map((p) => (_ocrRowsByImagePath[p] ?? const <String>[]).join('\n'))
+          .toList();
+      final rawDrafts = targetImages.length > 1
+          ? await widget.controller.extractWithCloudAiImages(
+              imagePaths: targetImages,
+              fallbackOcrTexts: perImageFallbacks,
               fallbackOcrText: _ocrRawTextCtrl.text,
               onProgress: (msg) {
-                fallbackNote = msg;
+                if (msg.contains('备用') || msg.contains('改用')) {
+                  fallbackNote = msg;
+                }
                 if (mounted) setState(() => _ocrBusyLabel = msg);
               },
             )
-          : await widget.controller.extractWithCloudAiText(_ocrRawTextCtrl.text);
+          : targetImages.length == 1
+              ? await widget.controller.extractWithCloudAiImage(
+                  imagePath: targetImages.first,
+                  fallbackOcrText: _ocrRawTextCtrl.text,
+                  onProgress: (msg) {
+                    fallbackNote = msg;
+                    if (mounted) setState(() => _ocrBusyLabel = msg);
+                  },
+                )
+              : await widget.controller
+                  .extractWithCloudAiText(_ocrRawTextCtrl.text);
       if (!mounted) return;
       final drafts = rawDrafts.map((d) {
         if (widget.initialKind == TaskKind.exam && d.kind == TaskKind.manual) {
@@ -527,7 +835,9 @@ class _AddTaskSheetState extends State<AddTaskSheet>
         _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
         _ocrStatus = fallbackNote != null
             ? '已自动切换备用模型完成整理（${sec}s），共 ${drafts.length} 条'
-            : 'AI 视觉整理完成（${sec}s），共 ${drafts.length} 条';
+            : (targetImages.length > 1
+                ? 'AI 批量视觉整理完成（${targetImages.length} 张，${sec}s），共 ${drafts.length} 条'
+                : 'AI 视觉整理完成（${sec}s），共 ${drafts.length} 条');
         if (drafts.isEmpty) {
           _ocrError = 'AI 未从图片中识别到有效作业或考试条目。';
         }
@@ -644,56 +954,89 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
         decoration: BoxDecoration(
           color: AppPalette.cobaltSoft,
           borderRadius: BorderRadius.circular(10),
         ),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(
-              Icons.attach_file_rounded,
-              size: 16,
-              color: AppPalette.cobaltBrand,
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                _attachDocumentOnImport
-                    ? '已带入文件：${doc.name}（任意页签保存均附带）'
-                    : '已暂停附带：${doc.name}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 12,
+            Row(
+              children: [
+                const Icon(
+                  Icons.attach_file_rounded,
+                  size: 16,
                   color: AppPalette.cobaltBrand,
-                  fontWeight: FontWeight.w500,
                 ),
-              ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    _attachDocumentOnImport
+                        ? '已带入文件：${doc.name}（任意页签保存均附带）'
+                        : '已暂停附带：${doc.name}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppPalette.cobaltBrand,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '移除带入文件',
+                  onPressed: _discardPickedDocument,
+                  icon: const Icon(
+                    Icons.close,
+                    size: 17,
+                    color: AppPalette.inkSecondary,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints(minWidth: 28, minHeight: 28),
+                ),
+              ],
             ),
-            TextButton(
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                minimumSize: const Size(0, 30),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-              ),
-              onPressed: () => setState(
-                () => _attachDocumentOnImport = !_attachDocumentOnImport,
-              ),
-              child: Text(_attachDocumentOnImport ? '不附带' : '附带'),
-            ),
-            IconButton(
-              tooltip: '移除带入文件',
-              onPressed: _discardPickedDocument,
-              icon: const Icon(
-                Icons.close,
-                size: 17,
-                color: AppPalette.inkSecondary,
-              ),
-              visualDensity: VisualDensity.compact,
-              padding: EdgeInsets.zero,
-              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilledButton.tonalIcon(
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 2,
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  onPressed: _pickExistingTaskForDocument,
+                  icon: const Icon(Icons.link_rounded, size: 15),
+                  label: const Text('挂到已有'),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                  ),
+                  onPressed: () => setState(
+                    () => _attachDocumentOnImport = !_attachDocumentOnImport,
+                  ),
+                  child: Text(_attachDocumentOnImport ? '不附带' : '附带'),
+                ),
+              ],
             ),
           ],
         ),
@@ -1014,12 +1357,165 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     );
   }
 
+  Widget _buildThumbPlaceholder(int index) {
+    return Container(
+      color: AppPalette.cobaltSoft,
+      alignment: Alignment.center,
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(
+            Icons.image_outlined,
+            size: 18,
+            color: AppPalette.cobaltBrand,
+          ),
+          Text(
+            '图${index + 1}',
+            style: const TextStyle(
+              fontSize: 10,
+              color: AppPalette.cobaltBrand,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSelectedPhotosBar() {
+    final count = _pickedImagePaths.length;
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.fromLTRB(10, 8, 8, 10),
+      decoration: BoxDecoration(
+        color: AppPalette.paperCanvas,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppPalette.hairline),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.collections_outlined,
+                size: 16,
+                color: AppPalette.cobaltBrand,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '已选 $count 张截图',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppPalette.inkPrimary,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                ),
+                onPressed: (_isRunningOcr || count >= _maxPickedImages)
+                    ? null
+                    : () => _runOfflineOcrGallery(append: true),
+                icon: const Icon(Icons.add_photo_alternate_outlined, size: 15),
+                label: const Text('+ 追加'),
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(0, 30),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  foregroundColor: AppPalette.inkSecondary,
+                ),
+                onPressed: _isRunningOcr ? null : _clearPickedImages,
+                child: const Text('清空'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (var index = 0; index < _pickedImagePaths.length; index++) ...[
+                  if (index > 0) const SizedBox(width: 8),
+                  _buildPhotoThumbnailItem(index),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPhotoThumbnailItem(int index) {
+    final path = _pickedImagePaths[index];
+    final file = File(path);
+    final exists = file.existsSync();
+    return SizedBox(
+      width: 48,
+      height: 48,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: exists
+                  ? Image.file(
+                      file,
+                      fit: BoxFit.cover,
+                      cacheWidth: 144,
+                      errorBuilder: (_, __, ___) =>
+                          _buildThumbPlaceholder(index),
+                    )
+                  : _buildThumbPlaceholder(index),
+            ),
+          ),
+          Positioned(
+            top: 2,
+            right: 2,
+            child: Semantics(
+              button: true,
+              label: '移除第 ${index + 1} 张截图',
+              child: GestureDetector(
+                onTap: _isRunningOcr ? null : () => _removePickedImageAt(index),
+                child: Container(
+                  width: 18,
+                  height: 18,
+                  decoration: const BoxDecoration(
+                    color: Color(0xA6000000),
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(
+                    Icons.close,
+                    size: 12,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildOcrTab() {
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         const Text(
-          '选图或导入 PDF / Word 后仅在本机解析。需要云端整理时请点下方按钮，确认后再发送。',
+          '支持一次选多张截图或导入 PDF / Word，均先在本机离线解析。需要云端整理时请点下方按钮，确认后再发送。',
           style: TextStyle(fontSize: 12.5, color: AppPalette.inkSecondary, height: 1.4),
         ),
         const SizedBox(height: 12),
@@ -1029,7 +1525,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
               child: FilledButton.icon(
                 onPressed: _isRunningOcr
                     ? null
-                    : () => _runOfflineOcr(ImageSource.gallery),
+                    : () => _runOfflineOcrGallery(append: false),
                 icon: const Icon(Icons.photo_library_outlined, size: 18),
                 label: const Text(
                   '从相册选截图',
@@ -1041,9 +1537,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             const SizedBox(width: 10),
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: _isRunningOcr
-                    ? null
-                    : () => _runOfflineOcr(ImageSource.camera),
+                onPressed: _isRunningOcr ? null : _runOfflineOcrCamera,
                 icon: const Icon(Icons.camera_alt_outlined, size: 18),
                 label: const Text(
                   '拍照识别',
@@ -1060,6 +1554,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
           icon: const Icon(Icons.description_outlined, size: 18),
           label: const Text('导入 PDF / Word 文档（.pdf / .docx）'),
         ),
+        if (_pickedImagePaths.isNotEmpty) _buildSelectedPhotosBar(),
         if (_isRunningOcr) ...[
           const SizedBox(height: 20),
           const Center(child: CircularProgressIndicator()),
@@ -1085,7 +1580,7 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             ),
           ),
         ],
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -1104,7 +1599,47 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             ),
           ],
         ),
-        const SizedBox(height: 14),
+        if (_ocrError != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppPalette.urgencyRedSoft,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(
+              _ocrError!,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: AppPalette.urgencyRed,
+              ),
+            ),
+          ),
+        ],
+        if (_ocrDrafts.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          ..._ocrDrafts.map(
+            (item) => _DraftPreviewCard(
+              key: ObjectKey(item),
+              item: item,
+              onChanged: () => setState(() {}),
+            ),
+          ),
+          const SizedBox(height: 10),
+          FilledButton(
+            onPressed: () => _importSelectedDrafts(
+              _ocrDrafts,
+              TaskSource.ocrImport,
+              attachment: _effectiveSharedDocument,
+            ),
+            child: Text(
+              _effectiveSharedDocument != null
+                  ? '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片（含附件）'
+                  : '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片',
+            ),
+          ),
+        ],
+        const SizedBox(height: 12),
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
@@ -1158,46 +1693,6 @@ class _AddTaskSheetState extends State<AddTaskSheet>
             ],
           ),
         ),
-        if (_ocrError != null) ...[
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: AppPalette.urgencyRedSoft,
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              _ocrError!,
-              style: const TextStyle(
-                fontSize: 12.5,
-                color: AppPalette.urgencyRed,
-              ),
-            ),
-          ),
-        ],
-        if (_ocrDrafts.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          ..._ocrDrafts.map(
-            (item) => _DraftPreviewCard(
-              key: ObjectKey(item),
-              item: item,
-              onChanged: () => setState(() {}),
-            ),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: () => _importSelectedDrafts(
-              _ocrDrafts,
-              TaskSource.ocrImport,
-              attachment: _effectiveSharedDocument,
-            ),
-            child: Text(
-              _effectiveSharedDocument != null
-                  ? '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片（含附件）'
-                  : '一键导入选中的 ${_ocrDrafts.where((e) => e.selected).length} 条卡片',
-            ),
-          ),
-        ],
       ],
     );
   }
@@ -1340,6 +1835,232 @@ class _DraftPreviewCard extends StatelessWidget {
                   ],
                 ],
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ExistingTaskPickerSheet extends StatefulWidget {
+  const _ExistingTaskPickerSheet({
+    required this.documentName,
+    required this.tasks,
+  });
+
+  final String documentName;
+  final List<TaskItem> tasks;
+
+  @override
+  State<_ExistingTaskPickerSheet> createState() =>
+      _ExistingTaskPickerSheetState();
+}
+
+class _ExistingTaskPickerSheetState extends State<_ExistingTaskPickerSheet> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  String _formatDeadline(DateTime? d) {
+    if (d == null) return '未设时间';
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.tasks
+        : widget.tasks.where((t) {
+            final haystack = [
+              t.title,
+              t.courseName ?? '',
+              t.location ?? '',
+              t.kind.label,
+              t.source.label,
+            ].join(' ').toLowerCase();
+            return haystack.contains(q);
+          }).toList();
+
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.72,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 10),
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppPalette.hairline,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '选择要挂载附件的待办',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: AppPalette.inkPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '将「${widget.documentName}」直接挂到已有待办或考试卡片上',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppPalette.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+              child: TextField(
+                controller: _searchCtrl,
+                onChanged: (v) => setState(() => _query = v),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                  hintText: '搜索已有待办、考试或课程…',
+                  suffixIcon: _query.isNotEmpty
+                      ? IconButton(
+                          tooltip: '清空搜索',
+                          onPressed: () {
+                            _searchCtrl.clear();
+                            setState(() => _query = '');
+                          },
+                          icon: const Icon(Icons.close, size: 17),
+                        )
+                      : null,
+                ),
+              ),
+            ),
+            Expanded(
+              child: filtered.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          '没有匹配的已有待办，请换个关键词试试',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: AppPalette.inkSecondary,
+                          ),
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, __) => const SizedBox(height: 8),
+                      itemBuilder: (context, index) {
+                        final task = filtered[index];
+                        final hasAttachment = task.attachmentPath != null &&
+                            task.attachmentPath!.trim().isNotEmpty;
+                        final metaParts = <String>[
+                          task.kind.label,
+                          if (task.courseName != null &&
+                              task.courseName!.trim().isNotEmpty)
+                            task.courseName!.trim(),
+                          _formatDeadline(task.deadline),
+                          if (task.status.isDone) '已完成',
+                        ];
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => Navigator.pop(context, task),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppPalette.paperCanvas,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AppPalette.hairline),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        task.title,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppPalette.inkPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    const Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: 18,
+                                      color: AppPalette.inkMuted,
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  metaParts.join(' · '),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: AppPalette.inkSecondary,
+                                  ),
+                                ),
+                                if (hasAttachment) ...[
+                                  const SizedBox(height: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppPalette.urgencyAmberSoft,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: const Text(
+                                      '已有附件，点击替换',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: AppPalette.urgencyAmber,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
             ),
           ],
         ),
