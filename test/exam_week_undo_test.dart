@@ -100,7 +100,7 @@ void main() {
 
   group('ExamWeekPage undo support on 360dp', () {
     testWidgets(
-      'tapping 已考完 marks done, shows AppBar & toast 撤销, tapping AppBar 撤销 restores pending',
+      'card menu 标记已考完 marks done, shows AppBar & toast 撤销, tapping AppBar 撤销 restores pending',
       (WidgetTester tester) async {
         tester.view.physicalSize = const Size(360, 780);
         tester.view.devicePixelRatio = 1.0;
@@ -131,16 +131,23 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 初始无撤销记录，AppBar 不显示撤销按钮
+        // 初始无撤销记录，AppBar 不显示撤销按钮，待考卡片不直接裸露「已考完」按钮
         expect(find.byKey(const Key('exam_week_appbar_undo')), findsNothing);
+        expect(find.text('已考完'), findsNothing);
         expect(controller.visibleExamTasks.single.status.isDone, isFalse);
 
-        // 点击「已考完」
-        await tester.tap(find.text('已考完'));
+        // 通过卡片 ⋯ 菜单点击「标记已考完」
+        await tester.tap(
+          find.byKey(const Key('exam_card_more_local:exam_done_test')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('标记已考完'), findsOneWidget);
+        await tester.tap(find.text('标记已考完'));
         await tester.pumpAndSettle();
 
         expect(controller.visibleExamTasks.single.status.isDone, isTrue);
-        expect(find.text('恢复待考'), findsOneWidget);
+        // 卡片上不再裸露独立「恢复待考」按钮，需通过 ⋯ 菜单操作
+        expect(find.widgetWithText(TextButton, '恢复待考'), findsNothing);
         // AppBar 和底部 Toast 均展示「撤销」
         expect(find.byKey(const Key('exam_week_appbar_undo')), findsOneWidget);
         expect(
@@ -151,13 +158,39 @@ void main() {
           findsOneWidget,
         );
 
-        // 点击 AppBar 的「撤销」按钮恢复待考
+        // 验证 ⋯ 菜单中提供「恢复待考」选项，点击后可关闭或恢复；此处验证 AppBar 撤销恢复待考
+        await tester.tap(
+          find.byKey(const Key('exam_card_more_local:exam_done_test')),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('恢复待考'), findsOneWidget);
+        // 关闭菜单后点击 AppBar「撤销」恢复待考
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
         await tester.tap(find.byKey(const Key('exam_week_appbar_undo')));
         await tester.pumpAndSettle();
 
         expect(controller.visibleExamTasks.single.status.isDone, isFalse);
         expect(find.byKey(const Key('exam_week_appbar_undo')), findsNothing);
-        expect(find.text('已考完'), findsOneWidget);
+        expect(find.text('已考完'), findsNothing);
+
+        // 再通过 ⋯ 菜单标记已考完后，通过 ⋯ 菜单的「恢复待考」也能恢复待考
+        await tester.tap(
+          find.byKey(const Key('exam_card_more_local:exam_done_test')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('标记已考完'));
+        await tester.pumpAndSettle();
+        expect(controller.visibleExamTasks.single.status.isDone, isTrue);
+
+        await tester.tap(
+          find.byKey(const Key('exam_card_more_local:exam_done_test')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('恢复待考'));
+        await tester.pumpAndSettle();
+        expect(controller.visibleExamTasks.single.status.isDone, isFalse);
 
         await tester.pump(const Duration(seconds: 4));
         await tester.pumpAndSettle();
@@ -252,9 +285,10 @@ void main() {
 
         expect(find.text('大学物理机考'), findsOneWidget);
 
-        // 打开卡片更多菜单：非本地考试仅展示「隐藏此考试」
+        // 打开卡片更多菜单：非本地考试展示「标记已考完」与「隐藏此考试」
         await tester.tap(find.byTooltip('更多操作'));
         await tester.pumpAndSettle();
+        expect(find.text('标记已考完'), findsOneWidget);
         expect(find.text('隐藏此考试'), findsOneWidget);
         expect(find.text('编辑考试'), findsNothing);
         expect(find.text('删除此考试'), findsNothing);

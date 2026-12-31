@@ -1,4 +1,7 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core/theme.dart';
 import '../data/app_controller.dart';
@@ -124,11 +127,25 @@ class _HomeShellState extends State<HomeShell> {
       floatingActionButton: _tabIndex == 0
           ? FloatingActionButton.extended(
               heroTag: 'home_add_task_fab',
-              onPressed: _openAddSheet,
+              onPressed: () {
+                HapticFeedback.lightImpact();
+                _openAddSheet();
+              },
+              elevation: 2,
+              highlightElevation: 4,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
               backgroundColor: AppPalette.cobaltBrand,
               foregroundColor: Colors.white,
-              icon: const Icon(Icons.add),
-              label: const Text('记一条'),
+              icon: const Icon(Icons.add_rounded, size: 20),
+              label: const Text(
+                '记一条',
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: 0.1,
+                ),
+              ),
             )
           : null,
       bottomNavigationBar: AnimatedBuilder(
@@ -137,13 +154,26 @@ class _HomeShellState extends State<HomeShell> {
           final pendingExamCount = widget.controller.visibleExamTasks
               .where((e) => !e.status.isDone)
               .length;
-          return Container(
+          final navBg = Theme.of(context).navigationBarTheme.backgroundColor ??
+              AppPalette.surfaceCard;
+          final isFrosted = navBg.a < 0.99;
+
+          final navBar = DecoratedBox(
             decoration: const BoxDecoration(
-              border: Border(top: BorderSide(color: AppPalette.hairline)),
+              border: Border(
+                top: BorderSide(color: AppPalette.hairline, width: 0.5),
+              ),
             ),
             child: NavigationBar(
+              height: 60,
+              labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
               selectedIndex: _tabIndex,
-              onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
+              onDestinationSelected: (idx) {
+                if (idx != _tabIndex) {
+                  HapticFeedback.selectionClick();
+                  setState(() => _tabIndex = idx);
+                }
+              },
               destinations: [
                 const NavigationDestination(
                   icon: Icon(Icons.checklist_rounded),
@@ -153,13 +183,23 @@ class _HomeShellState extends State<HomeShell> {
                 NavigationDestination(
                   icon: Badge(
                     isLabelVisible: pendingExamCount > 0,
-                    label: Text('$pendingExamCount'),
+                    label: Text(
+                      '$pendingExamCount',
+                      style: const TextStyle(
+                        fontFeatures: AppPalette.tabularFigures,
+                      ),
+                    ),
                     backgroundColor: AppPalette.examViolet,
                     child: const Icon(Icons.event_note_outlined),
                   ),
                   selectedIcon: Badge(
                     isLabelVisible: pendingExamCount > 0,
-                    label: Text('$pendingExamCount'),
+                    label: Text(
+                      '$pendingExamCount',
+                      style: const TextStyle(
+                        fontFeatures: AppPalette.tabularFigures,
+                      ),
+                    ),
                     backgroundColor: AppPalette.examViolet,
                     child: const Icon(Icons.event_note_rounded),
                   ),
@@ -182,6 +222,15 @@ class _HomeShellState extends State<HomeShell> {
                 ),
               ],
             ),
+          );
+
+          return ClipRect(
+            child: isFrosted
+                ? BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                    child: navBar,
+                  )
+                : navBar,
           );
         },
       ),

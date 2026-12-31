@@ -426,11 +426,67 @@ class ToolsPage extends StatelessWidget {
                   ],
                 ),
               ),
+              const SizedBox(height: 18),
+              Center(
+                child: InkWell(
+                  key: const Key('tools_github_star_link'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _openGitHubRepo(context),
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.star_border_rounded,
+                          size: 14,
+                          color: AppPalette.inkMuted,
+                        ),
+                        SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            '开源免费 · 喜欢的话欢迎去 GitHub 点颗 Star',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppPalette.inkMuted,
+                            ),
+                          ),
+                        ),
+                        SizedBox(width: 4),
+                        Icon(
+                          Icons.open_in_new_rounded,
+                          size: 12,
+                          color: AppPalette.inkMuted,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         );
       },
     );
+  }
+
+  Future<void> _openGitHubRepo(BuildContext context) async {
+    final uri = Uri.parse(AppBrand.repoUrl);
+    try {
+      final launched = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!launched && context.mounted) {
+        showAppToast(context, '无法调起浏览器，请手动访问 GitHub 仓库');
+      }
+    } catch (_) {
+      if (context.mounted) {
+        showAppToast(context, '无法调起浏览器，请手动访问 GitHub 仓库');
+      }
+    }
   }
 
   void _showSyncLogsSheet(BuildContext context) {

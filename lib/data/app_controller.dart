@@ -652,42 +652,117 @@ class AppController extends ChangeNotifier {
     String? attachmentPath,
     String? attachmentName,
   }) async {
-    String normKey(String s) =>
-        s.trim().toLowerCase().replaceAll(RegExp(r'[\s\-_《》【】()（）]'), '');
+    final nonEmptyCount =
+        drafts.where((d) => CloudAiService.normalizeTitle(d.title).isNotEmpty).length;
+    final dedupedDrafts = CloudAiService.deduplicateDrafts(drafts);
 
     var added = 0;
     var updated = 0;
-    var skipped = 0;
+    var enriched = 0;
+    var skipped =
+        (nonEmptyCount - dedupedDrafts.length).clamp(0, nonEmptyCount);
     final now = DateTime.now();
 
     final workingTasks = List<TaskItem>.from(_tasks);
-    for (final d in drafts) {
+    for (final d in dedupedDrafts) {
       final cleanTitle = d.title.trim();
       if (cleanTitle.isEmpty) continue;
-      final incomingKey = normKey(cleanTitle);
 
       TaskItem? matched;
+      var matchedAsSameTask = false;
       for (final existing in workingTasks) {
         if (existing.isHidden) continue;
-        if (existing.kind != d.kind) continue;
-        if (normKey(existing.title) != incomingKey) continue;
-        if (existing.courseName != null &&
-            existing.courseName!.trim().isNotEmpty &&
-            d.courseName != null &&
-            d.courseName!.trim().isNotEmpty &&
-            normKey(existing.courseName!) != normKey(d.courseName!)) {
-          continue;
+        if (CloudAiService.areLikelySameTask(
+          kindA: existing.kind,
+          titleA: existing.title,
+          courseNameA: existing.courseName,
+          deadlineA: existing.deadline,
+          locationA: existing.location,
+          seatNumberA: existing.seatNumber,
+          kindB: d.kind,
+          titleB: cleanTitle,
+          courseNameB: d.courseName,
+          deadlineB: d.deadline,
+          locationB: d.location,
+          seatNumberB: d.seatNumber,
+        )) {
+          matched = existing;
+          matchedAsSameTask = true;
+          break;
         }
-        matched = existing;
-        break;
+      }
+
+      // 若未命中同时间重叠匹配，保留原有「同名改期」原地更新能力
+      if (matched == null) {
+        final incomingKey = CloudAiService.normalizeTitle(cleanTitle);
+        final incomingCourseKey =
+            CloudAiService.normalizeTitle(d.courseName ?? '');
+        for (final existing in workingTasks) {
+          if (existing.isHidden) continue;
+          if (existing.kind != d.kind) continue;
+          if (CloudAiService.normalizeTitle(existing.title) != incomingKey) {
+            continue;
+          }
+          final existingCourseKey =
+              CloudAiService.normalizeTitle(existing.courseName ?? '');
+          if (existingCourseKey.isNotEmpty &&
+              incomingCourseKey.isNotEmpty &&
+              existingCourseKey != incomingCourseKey) {
+            continue;
+          }
+          matched = existing;
+          break;
+        }
       }
 
       if (matched != null) {
-        final sameDeadline = (matched.deadline == null && d.deadline == null) ||
-            (matched.deadline != null &&
-                d.deadline != null &&
-                matched.deadline!.difference(d.deadline!).inMinutes.abs() < 2);
-        if (sameDeadline) {
+        if (matchedAsSameTask) {
+          // 同一条目重复导入（如分批导入重叠截图）：若新草稿补全了缺失/更完整的字段，静默丰富原本地条目
+          if (matched.id.startsWith('local:')) {
+            final nextTitle = CloudAiService.pickBetterTitle(
+              matched.title,
+              cleanTitle,
+              kind: matched.kind,
+            );
+            final nextDeadline = matched.deadline ?? d.deadline;
+            final nextCourseName = CloudAiService.pickBetterField(
+              matched.courseName,
+              d.courseName,
+            );
+            final nextLocation = CloudAiService.pickBetterLocation(
+              matched.location,
+              d.location,
+            );
+            final nextSeatNumber = CloudAiService.pickBetterField(
+              matched.seatNumber,
+              d.seatNumber,
+            );
+            final nextNote = CloudAiService.pickBetterField(
+              matched.note,
+              d.note,
+            );
+            final hasEnrichment = nextTitle != matched.title ||
+                nextDeadline != matched.deadline ||
+                nextCourseName != matched.courseName ||
+                nextLocation != matched.location ||
+                nextSeatNumber != matched.seatNumber ||
+                nextNote != matched.note;
+            if (hasEnrichment) {
+              final revised = matched.copyWith(
+                title: nextTitle,
+                deadline: nextDeadline,
+                courseName: nextCourseName,
+                location: nextLocation,
+                seatNumber: nextSeatNumber,
+                note: nextNote,
+                updatedAt: now,
+              );
+              await _db.saveTask(revised);
+              workingTasks.removeWhere((t) => t.id == revised.id);
+              workingTasks.add(revised);
+              enriched++;
+            }
+          }
           skipped++;
           continue;
         }
@@ -695,16 +770,22 @@ class AppController extends ChangeNotifier {
         if (matched.id.startsWith('local:') && d.deadline != null) {
           final revised = matched.copyWith(
             deadline: d.deadline,
-            location: (d.location != null && d.location!.trim().isNotEmpty)
-                ? d.location!.trim()
-                : matched.location,
-            seatNumber:
-                (d.seatNumber != null && d.seatNumber!.trim().isNotEmpty)
-                    ? d.seatNumber!.trim()
-                    : matched.seatNumber,
-            note: (d.note != null && d.note!.trim().isNotEmpty)
-                ? d.note!.trim()
-                : matched.note,
+            courseName: CloudAiService.pickBetterField(
+              matched.courseName,
+              d.courseName,
+            ),
+            location: CloudAiService.pickBetterLocation(
+              matched.location,
+              d.location,
+            ),
+            seatNumber: CloudAiService.pickBetterField(
+              matched.seatNumber,
+              d.seatNumber,
+            ),
+            note: CloudAiService.pickBetterField(
+              matched.note,
+              d.note,
+            ),
             updatedAt: now,
           );
           await _db.saveTask(revised);
@@ -746,7 +827,7 @@ class AppController extends ChangeNotifier {
       added++;
     }
 
-    if (added > 0 || updated > 0) {
+    if (added > 0 || updated > 0 || enriched > 0) {
       await _reloadFromDb();
       notifyListeners();
     }

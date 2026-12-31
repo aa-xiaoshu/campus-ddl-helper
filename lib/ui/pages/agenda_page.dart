@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/brand.dart';
 import '../../core/models/task_item.dart';
@@ -98,6 +99,7 @@ class _AgendaPageState extends State<AgendaPage> {
   }
 
   void _toggleSearch() {
+    HapticFeedback.selectionClick();
     setState(() {
       _isSearching = !_isSearching;
       if (!_isSearching) {
@@ -105,6 +107,28 @@ class _AgendaPageState extends State<AgendaPage> {
         _searchQuery = '';
       }
     });
+  }
+
+  void _resetAllFilters(
+    AppController controller, {
+    bool clearSearch = false,
+  }) {
+    HapticFeedback.selectionClick();
+    if (clearSearch) {
+      _searchCtrl.clear();
+    }
+    setState(() {
+      if (clearSearch) {
+        _searchQuery = '';
+      }
+      _platformFilter = _PlatformFilter.all;
+    });
+    controller.setCategoryVisibility(
+      assignments: true,
+      exams: true,
+      manualTodos: true,
+      completedInAgenda: false,
+    );
   }
 
   bool _matchesQuery(TaskItem t, String q) {
@@ -128,9 +152,112 @@ class _AgendaPageState extends State<AgendaPage> {
     );
   }
 
+  Future<void> _showFilterSheet(
+    BuildContext context,
+    AppController controller,
+  ) async {
+    HapticFeedback.selectionClick();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return AnimatedBuilder(
+              animation: controller,
+              builder: (ctx, _) {
+                final trimmedQuery = _searchQuery.trim();
+                final matchedCount = controller.visibleAgendaTasks
+                    .where((t) =>
+                        _platformFilter.matches(t.source) &&
+                        _matchesQuery(t, trimmedQuery))
+                    .length;
+
+                final hasResettable = _platformFilter != _PlatformFilter.all ||
+                    !controller.showAssignments ||
+                    !controller.showExams ||
+                    !controller.showManualTodos ||
+                    controller.showCompletedInAgenda;
+
+                return _AgendaFilterSheet(
+                  selectedPlatform: _platformFilter,
+                  showAssignments: controller.showAssignments,
+                  showExams: controller.showExams,
+                  showManualTodos: controller.showManualTodos,
+                  showCompletedInAgenda: controller.showCompletedInAgenda,
+                  matchedCount: matchedCount,
+                  hasResettable: hasResettable,
+                  onSelectPlatform: (pf) {
+                    HapticFeedback.selectionClick();
+                    setState(() => _platformFilter = pf);
+                    setSheetState(() {});
+                  },
+                  onToggleCategory: ({
+                    bool? assignments,
+                    bool? exams,
+                    bool? manualTodos,
+                    bool? completedInAgenda,
+                  }) {
+                    HapticFeedback.selectionClick();
+                    controller.setCategoryVisibility(
+                      assignments: assignments,
+                      exams: exams,
+                      manualTodos: manualTodos,
+                      completedInAgenda: completedInAgenda,
+                    );
+                  },
+                  onResetAll: () {
+                    _resetAllFilters(controller);
+                    setSheetState(() {});
+                  },
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildCompactCategoryChip({
+    required String label,
+    required bool selected,
+    required Color cardBg,
+    required ValueChanged<bool> onSelected,
+  }) {
+    return FilterChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          color: selected ? AppPalette.cobaltBrand : AppPalette.inkSecondary,
+        ),
+      ),
+      selected: selected,
+      showCheckmark: false,
+      selectedColor: AppPalette.cobaltSoft,
+      backgroundColor: cardBg,
+      side: BorderSide(
+        color: selected
+            ? AppPalette.cobaltBrand.withValues(alpha: 0.32)
+            : AppPalette.hairline,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+      labelPadding: const EdgeInsets.symmetric(horizontal: 2),
+      visualDensity: const VisualDensity(horizontal: -2, vertical: -3),
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      onSelected: (v) {
+        HapticFeedback.selectionClick();
+        onSelected(v);
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    final cardBg = Theme.of(context).cardTheme.color ?? AppPalette.surfaceCard;
     return AnimatedBuilder(
       animation: controller,
       builder: (context, _) {
@@ -164,20 +291,43 @@ class _AgendaPageState extends State<AgendaPage> {
           grouped[t.urgencyAt(now)]!.add(t);
         }
 
-        final hasActiveFilter =
-            _platformFilter != _PlatformFilter.all || trimmedQuery.isNotEmpty;
+        final visibleBuckets = UrgencyBucket.values
+            .where((b) => grouped[b]!.isNotEmpty)
+            .toList();
+
+        final hasCategoryDisabled = !controller.showAssignments ||
+            !controller.showExams ||
+            !controller.showManualTodos;
+        final activeSecondaryCount =
+            (_platformFilter != _PlatformFilter.all ? 1 : 0) +
+                (controller.showCompletedInAgenda ? 1 : 0) +
+                (!controller.showAssignments ? 1 : 0) +
+                (!controller.showExams ? 1 : 0) +
+                (!controller.showManualTodos ? 1 : 0);
+
+        final hasActiveFilter = _platformFilter != _PlatformFilter.all ||
+            trimmedQuery.isNotEmpty ||
+            hasCategoryDisabled;
+
+        final showOffscreenPlatformPill =
+            _platformFilter != _PlatformFilter.all &&
+                _platformFilter != _PlatformFilter.chaoxing;
 
         return Scaffold(
           appBar: AppBar(
             title: const Text(AppBrand.displayName),
             actions: [
               IconButton(
-                tooltip: '日历视图',
+                key: const Key('agenda_appbar_calendar'),
+                tooltip: '待办周表 / 月历',
                 onPressed: () {
                   Navigator.push(
                     context,
                     MaterialPageRoute<void>(
-                      builder: (_) => CalendarViewPage(controller: controller),
+                      builder: (_) => CalendarViewPage(
+                        controller: controller,
+                        scope: CalendarViewScope.agendaOnly,
+                      ),
                     ),
                   );
                 },
@@ -259,16 +409,17 @@ class _AgendaPageState extends State<AgendaPage> {
                 child: RefreshIndicator(
                   onRefresh: controller.syncAllConnected,
                   child: ListView(
-                    padding: const EdgeInsets.fromLTRB(0, 4, 0, 96),
+                    padding: const EdgeInsets.fromLTRB(0, 2, 0, 96),
                     children: [
-                      // 顶部克制摘要条（3 项内联指标，点击「近期考试」直达考试周视图）
+                      // 顶部克制摘要条（3 项内联指标，点击「考试周 ›」直达考试周视图）
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                         child: _AgendaSummaryStrip(
                           pendingCount: pendingCount,
                           urgent24hCount: urgent24hCount,
                           examCount: examCount,
                           onTapExams: () {
+                            HapticFeedback.selectionClick();
                             final onOpen = widget.onOpenExamWeek;
                             if (onOpen != null) {
                               onOpen();
@@ -287,12 +438,12 @@ class _AgendaPageState extends State<AgendaPage> {
 
                       if (controller.showQuickGuideBanner)
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                           child: Material(
-                            color: AppPalette.cobaltSoft,
-                            borderRadius: BorderRadius.circular(12),
+                            color: AppPalette.cobaltSoft.withValues(alpha: 0.92),
+                            borderRadius: BorderRadius.circular(10),
                             child: InkWell(
-                              borderRadius: BorderRadius.circular(12),
+                              borderRadius: BorderRadius.circular(10),
                               onTap: () {
                                 Navigator.push(
                                   context,
@@ -302,22 +453,22 @@ class _AgendaPageState extends State<AgendaPage> {
                                 );
                               },
                               child: Padding(
-                                padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+                                padding: const EdgeInsets.fromLTRB(10, 4, 2, 4),
                                 child: Row(
                                   children: [
                                     const Icon(
                                       Icons.lightbulb_outline_rounded,
-                                      size: 18,
+                                      size: 16,
                                       color: AppPalette.cobaltBrand,
                                     ),
-                                    const SizedBox(width: 8),
+                                    const SizedBox(width: 6),
                                     const Expanded(
                                       child: Text(
                                         '30 秒指南：微信/QQ 划词、导图与 PDF/Word 怎么直达',
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                          fontSize: 12.5,
+                                          fontSize: 12,
                                           fontWeight: FontWeight.w600,
                                           color: AppPalette.cobaltBrand,
                                         ),
@@ -328,12 +479,12 @@ class _AgendaPageState extends State<AgendaPage> {
                                       visualDensity: VisualDensity.compact,
                                       padding: EdgeInsets.zero,
                                       constraints: const BoxConstraints(
-                                        minWidth: 32,
-                                        minHeight: 32,
+                                        minWidth: 28,
+                                        minHeight: 28,
                                       ),
                                       icon: const Icon(
                                         Icons.close,
-                                        size: 16,
+                                        size: 15,
                                         color: AppPalette.cobaltBrand,
                                       ),
                                       onPressed:
@@ -346,103 +497,167 @@ class _AgendaPageState extends State<AgendaPage> {
                           ),
                         ),
 
-                      // 分类级独立显示开关条（全宽滚动 + 16px 内边距，首枚「作业」永不裁切）
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Row(
-                          children: [
-                            FilterChip(
-                              label: const Text('作业'),
-                              selected: controller.showAssignments,
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onSelected: (v) => controller
-                                  .setCategoryVisibility(assignments: v),
-                            ),
-                            const SizedBox(width: 8),
-                            FilterChip(
-                              label: const Text('考试'),
-                              selected: controller.showExams,
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onSelected: (v) =>
-                                  controller.setCategoryVisibility(exams: v),
-                            ),
-                            const SizedBox(width: 8),
-                            FilterChip(
-                              label: const Text('手动待办'),
-                              selected: controller.showManualTodos,
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onSelected: (v) => controller
-                                  .setCategoryVisibility(manualTodos: v),
-                            ),
-                            const SizedBox(width: 8),
-                            FilterChip(
-                              label: const Text('含已提交'),
-                              selected: controller.showCompletedInAgenda,
-                              visualDensity: VisualDensity.compact,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.shrinkWrap,
-                              onSelected: (v) =>
-                                  controller.setCategoryVisibility(
-                                completedInAgenda: v,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const SizedBox(height: 6),
-
-                      // 来源筛选条（全部来源 / 学习通 / 雨课堂 / 知到 / 手动）
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Row(
-                          children: _PlatformFilter.values.map((pf) {
-                            final selected = _platformFilter == pf;
-                            return Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: ChoiceChip(
-                                label: Text(
-                                  pf.label,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w500,
-                                    color: selected
-                                        ? pf.accentFg
-                                        : AppPalette.inkSecondary,
+                      // 单行聚合筛选栏：左侧快捷标签 + 右侧「筛选」抽屉入口（两排压缩为一排）
+                      Row(
+                        key: const Key('agenda_filter_bar'),
+                        children: [
+                          Expanded(
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              padding: const EdgeInsets.only(left: 16, right: 6),
+                              child: Row(
+                                children: [
+                                  _buildCompactCategoryChip(
+                                    label: '作业',
+                                    selected: controller.showAssignments,
+                                    cardBg: cardBg,
+                                    onSelected: (v) => controller
+                                        .setCategoryVisibility(assignments: v),
                                   ),
-                                ),
-                                selected: selected,
-                                showCheckmark: false,
-                                selectedColor: pf.accentBg,
-                                backgroundColor: AppPalette.paperCanvas,
-                                side: BorderSide(
-                                  color: selected
-                                      ? pf.accentFg.withValues(alpha: 0.35)
-                                      : AppPalette.hairline,
-                                ),
-                                visualDensity: VisualDensity.compact,
-                                materialTapTargetSize:
-                                    MaterialTapTargetSize.shrinkWrap,
-                                onSelected: (_) =>
-                                    setState(() => _platformFilter = pf),
+                                  const SizedBox(width: 5),
+                                  _buildCompactCategoryChip(
+                                    label: '考试',
+                                    selected: controller.showExams,
+                                    cardBg: cardBg,
+                                    onSelected: (v) => controller
+                                        .setCategoryVisibility(exams: v),
+                                  ),
+                                  if (showOffscreenPlatformPill) ...[
+                                    const SizedBox(width: 5),
+                                    _ActiveFilterPill(
+                                      key: const Key(
+                                          'agenda_active_platform_pill'),
+                                      label: _platformFilter.label,
+                                      fg: _platformFilter.accentFg,
+                                      bg: _platformFilter.accentBg,
+                                      onClear: () {
+                                        HapticFeedback.selectionClick();
+                                        setState(() => _platformFilter =
+                                            _PlatformFilter.all);
+                                      },
+                                    ),
+                                  ],
+                                  if (controller.showCompletedInAgenda) ...[
+                                    const SizedBox(width: 5),
+                                    _ActiveFilterPill(
+                                      key: const Key(
+                                          'agenda_active_completed_pill'),
+                                      label: '含已提交',
+                                      fg: AppPalette.cobaltBrand,
+                                      bg: AppPalette.cobaltSoft,
+                                      onClear: () {
+                                        HapticFeedback.selectionClick();
+                                        controller.setCategoryVisibility(
+                                          completedInAgenda: false,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                    ),
+                                    child: Container(
+                                      width: 1,
+                                      height: 16,
+                                      color: AppPalette.hairline,
+                                    ),
+                                  ),
+                                  ..._PlatformFilter.values.map((pf) {
+                                    final selected = _platformFilter == pf;
+                                    return Padding(
+                                      padding: const EdgeInsets.only(right: 5),
+                                      child: ChoiceChip(
+                                        label: Text(
+                                          pf.label,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: selected
+                                                ? FontWeight.w600
+                                                : FontWeight.w500,
+                                            color: selected
+                                                ? pf.accentFg
+                                                : AppPalette.inkSecondary,
+                                          ),
+                                        ),
+                                        selected: selected,
+                                        showCheckmark: false,
+                                        selectedColor: pf.accentBg,
+                                        backgroundColor: cardBg,
+                                        side: BorderSide(
+                                          color: selected
+                                              ? pf.accentFg
+                                                  .withValues(alpha: 0.35)
+                                              : AppPalette.hairline,
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 6,
+                                          vertical: 0,
+                                        ),
+                                        labelPadding:
+                                            const EdgeInsets.symmetric(
+                                          horizontal: 2,
+                                        ),
+                                        visualDensity: const VisualDensity(
+                                          horizontal: -2,
+                                          vertical: -3,
+                                        ),
+                                        materialTapTargetSize:
+                                            MaterialTapTargetSize.shrinkWrap,
+                                        onSelected: (_) {
+                                          HapticFeedback.selectionClick();
+                                          setState(() => _platformFilter = pf);
+                                        },
+                                      ),
+                                    );
+                                  }),
+                                  Padding(
+                                    padding: const EdgeInsets.only(
+                                      left: 1,
+                                      right: 6,
+                                    ),
+                                    child: Container(
+                                      width: 1,
+                                      height: 16,
+                                      color: AppPalette.hairline,
+                                    ),
+                                  ),
+                                  _buildCompactCategoryChip(
+                                    label: '手动待办',
+                                    selected: controller.showManualTodos,
+                                    cardBg: cardBg,
+                                    onSelected: (v) => controller
+                                        .setCategoryVisibility(manualTodos: v),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  _buildCompactCategoryChip(
+                                    label: '含已提交',
+                                    selected: controller.showCompletedInAgenda,
+                                    cardBg: cardBg,
+                                    onSelected: (v) =>
+                                        controller.setCategoryVisibility(
+                                      completedInAgenda: v,
+                                    ),
+                                  ),
+                                ],
                               ),
-                            );
-                          }).toList(),
-                        ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(left: 4, right: 14),
+                            child: _FilterSheetButton(
+                              key: const Key('agenda_filter_sheet_btn'),
+                              activeCount: activeSecondaryCount,
+                              cardBg: cardBg,
+                              onTap: () =>
+                                  _showFilterSheet(context, controller),
+                            ),
+                          ),
+                        ],
                       ),
 
                       if (controller.statusBanner != null) ...[
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 8),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: _InlineNotice(
@@ -452,7 +667,7 @@ class _AgendaPageState extends State<AgendaPage> {
                         ),
                       ],
                       if (controller.lastError != null) ...[
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 8),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: _InlineNotice(
@@ -462,7 +677,7 @@ class _AgendaPageState extends State<AgendaPage> {
                         ),
                       ],
                       if (controller.recentDeadlineChanges.isNotEmpty) ...[
-                        const SizedBox(height: 10),
+                        const SizedBox(height: 8),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: _DeadlineChangesBanner(
@@ -472,62 +687,31 @@ class _AgendaPageState extends State<AgendaPage> {
                         ),
                       ],
 
-                      const SizedBox(height: 12),
-                      if (tasks.isEmpty)
+                      if (tasks.isEmpty) ...[
+                        const SizedBox(height: 12),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: _EmptyAgendaState(
                             hasSession: controller.hasAnyConnectedPlatform,
                             hasActiveFilter: hasActiveFilter,
                             onResetFilter: hasActiveFilter
-                                ? () {
-                                    _searchCtrl.clear();
-                                    setState(() {
-                                      _searchQuery = '';
-                                      _platformFilter = _PlatformFilter.all;
-                                    });
-                                  }
+                                ? () => _resetAllFilters(
+                                      controller,
+                                      clearSearch: true,
+                                    )
                                 : null,
                           ),
-                        )
-                      else
-                        ...UrgencyBucket.values.expand((bucket) {
+                        ),
+                      ] else
+                        ...visibleBuckets.asMap().entries.expand((entry) {
+                          final index = entry.key;
+                          final bucket = entry.value;
                           final bucketItems = grouped[bucket]!;
-                          if (bucketItems.isEmpty) return const <Widget>[];
                           return [
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(18, 6, 18, 8),
-                              child: Row(
-                                children: [
-                                  Text(
-                                    bucket.label,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                      color: AppPalette.inkSecondary,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 6,
-                                      vertical: 1,
-                                    ),
-                                    decoration: BoxDecoration(
-                                      color: AppPalette.hairline,
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                    child: Text(
-                                      '${bucketItems.length}',
-                                      style: const TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: AppPalette.inkSecondary,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
+                            _UrgencySectionHeader(
+                              bucket: bucket,
+                              count: bucketItems.length,
+                              isFirst: index == 0,
                             ),
                             ...bucketItems.map(
                               (task) => Padding(
@@ -590,7 +774,6 @@ class _AgendaPageState extends State<AgendaPage> {
                                 ),
                               ),
                             ),
-                            const SizedBox(height: 4),
                           ];
                         }),
                     ],
@@ -601,6 +784,389 @@ class _AgendaPageState extends State<AgendaPage> {
           ),
         );
       },
+    );
+  }
+}
+
+class _FilterSheetButton extends StatelessWidget {
+  const _FilterSheetButton({
+    super.key,
+    required this.activeCount,
+    required this.cardBg,
+    required this.onTap,
+  });
+
+  final int activeCount;
+  final Color cardBg;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = activeCount > 0;
+    final fg = active ? AppPalette.cobaltBrand : AppPalette.inkSecondary;
+    final bg = active ? AppPalette.cobaltSoft : cardBg;
+    final borderColor = active
+        ? AppPalette.cobaltBrand.withValues(alpha: 0.35)
+        : AppPalette.hairline;
+
+    return Material(
+      color: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: borderColor),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.tune_rounded, size: 15, color: fg),
+              const SizedBox(width: 3),
+              Text(
+                '筛选',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: active ? FontWeight.w600 : FontWeight.w500,
+                  color: fg,
+                ),
+              ),
+              if (active) ...[
+                const SizedBox(width: 4),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 0.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppPalette.cobaltBrand,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '$activeCount',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      height: 1.25,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ActiveFilterPill extends StatelessWidget {
+  const _ActiveFilterPill({
+    super.key,
+    required this.label,
+    required this.fg,
+    required this.bg,
+    required this.onClear,
+  });
+
+  final String label;
+  final Color fg;
+  final Color bg;
+  final VoidCallback onClear;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: fg.withValues(alpha: 0.35)),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onClear,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
+              ),
+              const SizedBox(width: 3),
+              Icon(Icons.close_rounded, size: 13, color: fg),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AgendaFilterSheet extends StatelessWidget {
+  const _AgendaFilterSheet({
+    required this.selectedPlatform,
+    required this.showAssignments,
+    required this.showExams,
+    required this.showManualTodos,
+    required this.showCompletedInAgenda,
+    required this.matchedCount,
+    required this.hasResettable,
+    required this.onSelectPlatform,
+    required this.onToggleCategory,
+    required this.onResetAll,
+  });
+
+  final _PlatformFilter selectedPlatform;
+  final bool showAssignments;
+  final bool showExams;
+  final bool showManualTodos;
+  final bool showCompletedInAgenda;
+  final int matchedCount;
+  final bool hasResettable;
+  final ValueChanged<_PlatformFilter> onSelectPlatform;
+  final void Function({
+    bool? assignments,
+    bool? exams,
+    bool? manualTodos,
+    bool? completedInAgenda,
+  }) onToggleCategory;
+  final VoidCallback onResetAll;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: Padding(
+        key: const Key('agenda_filter_sheet'),
+        padding: const EdgeInsets.fromLTRB(18, 10, 18, 20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: AppPalette.hairline,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    '筛选待办',
+                    style: TextStyle(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w700,
+                      color: AppPalette.inkPrimary,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '关闭筛选',
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.close, size: 20),
+                  visualDensity: VisualDensity.compact,
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              '来源筛选',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppPalette.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _PlatformFilter.values.map((pf) {
+                final selected = selectedPlatform == pf;
+                return ChoiceChip(
+                  label: Text(
+                    pf.label,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                      color: selected ? pf.accentFg : AppPalette.inkSecondary,
+                    ),
+                  ),
+                  selected: selected,
+                  showCheckmark: false,
+                  selectedColor: pf.accentBg,
+                  backgroundColor: AppPalette.paperCanvas,
+                  side: BorderSide(
+                    color: selected
+                        ? pf.accentFg.withValues(alpha: 0.38)
+                        : AppPalette.hairline,
+                  ),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (_) => onSelectPlatform(pf),
+                );
+              }).toList(),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              '显示内容',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppPalette.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilterChip(
+                  label: const Text('作业'),
+                  selected: showAssignments,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (v) => onToggleCategory(assignments: v),
+                ),
+                FilterChip(
+                  label: const Text('考试'),
+                  selected: showExams,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (v) => onToggleCategory(exams: v),
+                ),
+                FilterChip(
+                  label: const Text('手动待办'),
+                  selected: showManualTodos,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (v) => onToggleCategory(manualTodos: v),
+                ),
+                FilterChip(
+                  label: const Text('含已提交'),
+                  selected: showCompletedInAgenda,
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  onSelected: (v) => onToggleCategory(completedInAgenda: v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                OutlinedButton(
+                  key: const Key('agenda_filter_reset_btn'),
+                  onPressed: hasResettable ? onResetAll : null,
+                  child: const Text('一键重置筛选'),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: Text('查看 $matchedCount 条待办'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _UrgencySectionHeader extends StatelessWidget {
+  const _UrgencySectionHeader({
+    required this.bucket,
+    required this.count,
+    required this.isFirst,
+  });
+
+  final UrgencyBucket bucket;
+  final int count;
+  final bool isFirst;
+
+  Color get _dotColor {
+    switch (bucket) {
+      case UrgencyBucket.overdue:
+        return AppPalette.urgencyRed;
+      case UrgencyBucket.within24h:
+        return AppPalette.urgencyAmber;
+      case UrgencyBucket.within72h:
+        return AppPalette.cobaltBrand;
+      case UrgencyBucket.thisWeek:
+      case UrgencyBucket.noDeadline:
+      case UrgencyBucket.ended:
+        return AppPalette.inkMuted;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isOverdue = bucket == UrgencyBucket.overdue;
+    final labelColor =
+        isOverdue ? AppPalette.urgencyRed : AppPalette.inkSecondary;
+    final pillBg = isOverdue
+        ? AppPalette.urgencyRedSoft
+        : AppPalette.hairline.withValues(alpha: 0.75);
+    final pillFg = isOverdue ? AppPalette.urgencyRed : AppPalette.inkSecondary;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(18, isFirst ? 10 : 16, 18, 8),
+      child: Row(
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              color: _dotColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            bucket.label,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.1,
+              color: labelColor,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: pillBg,
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '$count',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: pillFg,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -620,12 +1186,23 @@ class _AgendaSummaryStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final surfaceColor =
+        Theme.of(context).cardTheme.color ?? AppPalette.surfaceCard;
     return Container(
-      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+      padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 6),
       decoration: BoxDecoration(
-        color: Theme.of(context).cardTheme.color ?? AppPalette.surfaceCard,
+        color: surfaceColor,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppPalette.hairline),
+        border: Border.all(
+          color: AppPalette.hairline.withValues(alpha: 0.85),
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.025),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
       ),
       child: IntrinsicHeight(
         child: Row(
@@ -639,7 +1216,13 @@ class _AgendaSummaryStrip extends StatelessWidget {
                     : AppPalette.inkPrimary,
               ),
             ),
-            const VerticalDivider(width: 1, thickness: 1),
+            VerticalDivider(
+              width: 1,
+              thickness: 1,
+              indent: 4,
+              endIndent: 4,
+              color: AppPalette.hairline.withValues(alpha: 0.8),
+            ),
             Expanded(
               child: _StripMetric(
                 label: '24h 紧急',
@@ -649,7 +1232,13 @@ class _AgendaSummaryStrip extends StatelessWidget {
                     : AppPalette.inkMuted,
               ),
             ),
-            const VerticalDivider(width: 1, thickness: 1),
+            VerticalDivider(
+              width: 1,
+              thickness: 1,
+              indent: 4,
+              endIndent: 4,
+              color: AppPalette.hairline.withValues(alpha: 0.8),
+            ),
             Expanded(
               child: InkWell(
                 borderRadius: BorderRadius.circular(8),
@@ -690,13 +1279,14 @@ class _StripMetric extends StatelessWidget {
           '$value',
           maxLines: 1,
           style: TextStyle(
-            fontSize: 18,
+            fontSize: 17,
             height: 1.15,
             fontWeight: FontWeight.w700,
             color: accent,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
-        const SizedBox(height: 2),
+        const SizedBox(height: 1.5),
         Text(
           label,
           maxLines: 1,

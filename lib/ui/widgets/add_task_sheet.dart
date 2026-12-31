@@ -8,6 +8,7 @@ import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
 import '../../data/app_controller.dart';
 import '../../services/chinese_notice_parser.dart';
+import '../../services/cloud_ai_service.dart';
 import '../../services/document_import_service.dart';
 import '../../services/local_attachment_service.dart';
 import '../../services/offline_ocr_service.dart';
@@ -313,9 +314,11 @@ class _AddTaskSheetState extends State<AddTaskSheet>
   void _runLocalTextParse() {
     final raw = _pasteCtrl.text.trim();
     if (raw.isEmpty) return;
-    final drafts = ChineseNoticeParser.parseMultiLineText(
-      raw,
-      defaultKind: _preferredDefaultKind,
+    final drafts = CloudAiService.deduplicateDrafts(
+      ChineseNoticeParser.parseMultiLineText(
+        raw,
+        defaultKind: _preferredDefaultKind,
+      ),
     );
     setState(() {
       _textError = null;
@@ -561,9 +564,11 @@ class _AddTaskSheetState extends State<AddTaskSheet>
 
       final drafts = joinedRaw.isEmpty
           ? const <ParsedTaskDraft>[]
-          : ChineseNoticeParser.parseMultiLineText(
-              joinedRaw,
-              defaultKind: _preferredDefaultKind,
+          : CloudAiService.deduplicateDrafts(
+              ChineseNoticeParser.parseMultiLineText(
+                joinedRaw,
+                defaultKind: _preferredDefaultKind,
+              ),
             );
 
       setState(() {
@@ -615,9 +620,11 @@ class _AddTaskSheetState extends State<AddTaskSheet>
     _ocrRawTextCtrl.text = joinedRaw;
     final drafts = joinedRaw.isEmpty
         ? const <ParsedTaskDraft>[]
-        : ChineseNoticeParser.parseMultiLineText(
-            joinedRaw,
-            defaultKind: _preferredDefaultKind,
+        : CloudAiService.deduplicateDrafts(
+            ChineseNoticeParser.parseMultiLineText(
+              joinedRaw,
+              defaultKind: _preferredDefaultKind,
+            ),
           );
     setState(() {
       _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
@@ -816,20 +823,23 @@ class _AddTaskSheetState extends State<AddTaskSheet>
               : await widget.controller
                   .extractWithCloudAiText(_ocrRawTextCtrl.text);
       if (!mounted) return;
-      final drafts = rawDrafts.map((d) {
-        if (widget.initialKind == TaskKind.exam && d.kind == TaskKind.manual) {
-          return ParsedTaskDraft(
-            title: d.title,
-            kind: TaskKind.exam,
-            courseName: d.courseName,
-            deadline: d.deadline,
-            location: d.location,
-            seatNumber: d.seatNumber,
-            note: d.note,
-          );
-        }
-        return d;
-      }).toList();
+      final drafts = CloudAiService.deduplicateDrafts(
+        rawDrafts.map((d) {
+          if (widget.initialKind == TaskKind.exam &&
+              d.kind == TaskKind.manual) {
+            return ParsedTaskDraft(
+              title: d.title,
+              kind: TaskKind.exam,
+              courseName: d.courseName,
+              deadline: d.deadline,
+              location: d.location,
+              seatNumber: d.seatNumber,
+              note: d.note,
+            );
+          }
+          return d;
+        }).toList(),
+      );
       final sec = (sw.elapsedMilliseconds / 1000).toStringAsFixed(1);
       setState(() {
         _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();
@@ -862,9 +872,11 @@ class _AddTaskSheetState extends State<AddTaskSheet>
       });
       return;
     }
-    final drafts = ChineseNoticeParser.parseMultiLineText(
-      raw,
-      defaultKind: _preferredDefaultKind,
+    final drafts = CloudAiService.deduplicateDrafts(
+      ChineseNoticeParser.parseMultiLineText(
+        raw,
+        defaultKind: _preferredDefaultKind,
+      ),
     );
     setState(() {
       _ocrDrafts = drafts.map((d) => _EditableDraft(draft: d)).toList();

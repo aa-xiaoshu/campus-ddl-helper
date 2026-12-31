@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../core/models/task_item.dart';
 import 'ai_notice_extractor.dart';
 import 'chinese_notice_parser.dart';
 
@@ -412,13 +413,14 @@ class CloudAiService {
       if (mergedFallback.isEmpty) {
         throw const CloudAiException('当前所选模型仅支持纯文本，请先等待离线识图提取原文后再点击 AI 整理。');
       }
-      return extractFromText(
+      final drafts = await extractFromText(
         config: config,
         apiKey: apiKey,
         text: mergedFallback,
         now: now,
         onProgress: onProgress,
       );
+      return deduplicateDrafts(drafts);
     }
 
     final collected = <ParsedTaskDraft>[];
@@ -459,38 +461,496 @@ class CloudAiService {
     return deduplicateDrafts(collected);
   }
 
-  /// 合并多张图片识别出的重复条目（同名同类型且时间接近 2 分钟内自动去重，并补齐缺失的考场/座位/备注）。
-  static List<ParsedTaskDraft> deduplicateDrafts(List<ParsedTaskDraft> drafts) {
-    String norm(String s) =>
-        s.trim().toLowerCase().replaceAll(RegExp(r'[\s\-_《》【】()（）]'), '');
+  static const List<String> _examNoiseTerms = [
+    '期末考试',
+    '期中考试',
+    '课程考试',
+    '闭卷考试',
+    '开卷考试',
+    '上机考试',
+    '随堂考试',
+    '随堂测验',
+    '期末测验',
+    '期中测验',
+    '期末考查',
+    '期中考查',
+    '线上考试',
+    '线下考试',
+    '期末',
+    '期中',
+    '闭卷',
+    '开卷',
+    '机考',
+    '笔试',
+    '考试',
+    '测验',
+    '考查',
+  ];
 
+  static final RegExp _bracketCourseCodeRe = RegExp(
+    r'[\(\[\{]\s*[a-z]{0,4}\d[\d\-_a-z]{0,16}\s*[\)\]\}]',
+  );
+  static final RegExp _bracketTagRe = RegExp(
+    r'[\(\[\{]\s*(?:双语|全英文|英文|英|中英文|重修|缓考|补考|必修|选修|通识|限选|任选|实验班|拔尖班|荣誉|线上|线下|网考|机考|笔试|开卷|闭卷)\s*[\)\]\}]',
+  );
+  static final RegExp _leadingCourseCodeRe = RegExp(
+    r'^(?:[a-z]{0,4}\d{5,}(?:[-_]\d+)?|\d{3,}-\d+)\s*',
+  );
+  static final RegExp _trailingClassNumRe = RegExp(r'(?:[-_]\d{1,3})+$');
+  static final RegExp _punctSpaceRe = RegExp(
+    r'''[\s\-_—–·•.,，。、:：;；!！?？'"“”‘’《》〈〉【】\[\]()（）{}「」『』/\\|~`@#\$%\^&\*\+=<>…]+''',
+  );
+
+  static String _toHalfWidth(String input) {
+    final sb = StringBuffer();
+    for (final rune in input.runes) {
+      if (rune == 0x3000) {
+        sb.write(' ');
+      } else if (rune >= 0xFF01 && rune <= 0xFF5E) {
+        sb.writeCharCode(rune - 0xFEE0);
+      } else {
+        sb.writeCharCode(rune);
+      }
+    }
+    return sb.toString();
+  }
+
+  static String _cleanAndHalfWidth(String raw) {
+    return _toHalfWidth(
+      AiNoticeExtractor.normalizeSimplifiedAndClean(raw),
+    ).toLowerCase().trim();
+  }
+
+  /// 标题基础归一化：简繁统一、全半角统一、小写、去除首尾课程号/课序号/教学标签及标点空白。
+  static String normalizeTitle(String raw) {
+    final base = _cleanAndHalfWidth(raw);
+    if (base.isEmpty) return '';
+    final stripped = base
+        .replaceAll(_bracketCourseCodeRe, ' ')
+        .replaceAll(_bracketTagRe, ' ')
+        .replaceFirst(_leadingCourseCodeRe, '')
+        .trim()
+        .replaceFirst(_trailingClassNumRe, '')
+        .replaceAll(_punctSpaceRe, '');
+    if (stripped.isNotEmpty) return stripped;
+    return base.replaceAll(_punctSpaceRe, '');
+  }
+
+  /// 提取核心学科/标题串：在基础归一化之上，针对考试剥离常见考试修饰词（若剥离后为空则回退到基础归一化标题）。
+  static String normalizeCoreTitle(String raw, {required TaskKind kind}) {
+    final normalized = normalizeTitle(raw);
+    if (normalized.isEmpty) return '';
+    if (kind != TaskKind.exam) return normalized;
+    var core = normalized;
+    for (final term in _examNoiseTerms) {
+      core = core.replaceAll(term, '');
+    }
+    return core.isEmpty ? normalized : core;
+  }
+
+  static bool _isGenericExamTitle(String raw) {
+    final normalized = normalizeTitle(raw);
+    if (normalized.isEmpty) return true;
+    var core = normalized;
+    for (final term in _examNoiseTerms) {
+      core = core.replaceAll(term, '');
+    }
+    return core.isEmpty;
+  }
+
+  static String _normalizeLocation(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return '';
+    var s = _cleanAndHalfWidth(raw).replaceAll(_punctSpaceRe, '');
+    s = s.replaceFirst(RegExp(r'^[0o](?=[\u4e00-\u9fff])'), '');
+    return s;
+  }
+
+  /// 将「综合楼b座b303」这类重复楼座前缀归约为「综合楼b303」，同时保留「a座302」与「b座302」的区分。
+  static String _canonicalLocation(String normalizedLoc) {
+    if (normalizedLoc.isEmpty) return '';
+    return normalizedLoc.replaceAllMapped(
+      RegExp(r'([a-z])座(?=\1\d)'),
+      (_) => '',
+    );
+  }
+
+  static bool _doLocationsMatch(String locA, String locB) {
+    if (locA.isEmpty || locB.isEmpty) return false;
+    final canA = _canonicalLocation(locA);
+    final canB = _canonicalLocation(locB);
+    final minLen = canA.length < canB.length ? canA.length : canB.length;
+    if (minLen < 3) return false;
+    return canA == canB || canA.contains(canB) || canB.contains(canA);
+  }
+
+  static bool _areLocationsClearlyDifferent(String locA, String locB) {
+    if (locA.isEmpty || locB.isEmpty) return false;
+    return !_doLocationsMatch(locA, locB);
+  }
+
+  static String _normalizeSeat(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return '';
+    var s = _cleanAndHalfWidth(raw).replaceAll(_punctSpaceRe, '');
+    s = s.replaceAll(RegExp(r'(?:座位号|座位|座号|座|号)$'), '');
+    s = s.replaceFirst(RegExp(r'^(?:座位号|座位|座号|座)'), '');
+    return s;
+  }
+
+  static bool _hasConflictingExamPhase(String rawA, String rawB) {
+    final a = _cleanAndHalfWidth(rawA);
+    final b = _cleanAndHalfWidth(rawB);
+    final aMid = a.contains('期中');
+    final bMid = b.contains('期中');
+    final aFin = a.contains('期末');
+    final bFin = b.contains('期末');
+    if ((aMid && bFin) || (aFin && bMid)) return true;
+    final aMakeup = a.contains('补考') || a.contains('缓考');
+    final bMakeup = b.contains('补考') || b.contains('缓考');
+    if ((aMakeup && !bMakeup && (bMid || bFin)) ||
+        (bMakeup && !aMakeup && (aMid || aFin))) {
+      return true;
+    }
+    return false;
+  }
+
+  static int? _extractAssignmentIndex(String normalized) {
+    const zhDigits = {
+      '一': 1,
+      '二': 2,
+      '三': 3,
+      '四': 4,
+      '五': 5,
+      '六': 6,
+      '七': 7,
+      '八': 8,
+      '九': 9,
+      '十': 10,
+    };
+    int? parseToken(String tok) {
+      final asInt = int.tryParse(tok);
+      if (asInt != null) return asInt;
+      if (tok.length == 1) return zhDigits[tok];
+      if (tok.startsWith('十') && tok.length == 2 && zhDigits.containsKey(tok[1])) {
+        return 10 + zhDigits[tok[1]]!;
+      }
+      if (tok.endsWith('十') && tok.length == 2 && zhDigits.containsKey(tok[0])) {
+        return zhDigits[tok[0]]! * 10;
+      }
+      if (tok.length == 3 &&
+          tok[1] == '十' &&
+          zhDigits.containsKey(tok[0]) &&
+          zhDigits.containsKey(tok[2])) {
+        return zhDigits[tok[0]]! * 10 + zhDigits[tok[2]]!;
+      }
+      return null;
+    }
+
+    final m = RegExp(
+      r'(?:第([一二三四五六七八九十\d]{1,3})[次章讲周节]|(?:作业|实验|小测|测验|报告|任务|练习|lab|hw)([一二三四五六七八九十\d]{1,3}))',
+    ).firstMatch(normalized);
+    if (m == null) return null;
+    final token = m.group(1) ?? m.group(2);
+    if (token == null || token.isEmpty) return null;
+    return parseToken(token);
+  }
+
+  static double _bigramDice(String a, String b) {
+    if (a.length < 2 || b.length < 2) return 0.0;
+    final gramsA = <String, int>{};
+    for (var i = 0; i < a.length - 1; i++) {
+      final g = a.substring(i, i + 2);
+      gramsA[g] = (gramsA[g] ?? 0) + 1;
+    }
+    final gramsB = <String, int>{};
+    for (var i = 0; i < b.length - 1; i++) {
+      final g = b.substring(i, i + 2);
+      gramsB[g] = (gramsB[g] ?? 0) + 1;
+    }
+    var intersection = 0;
+    for (final entry in gramsA.entries) {
+      final countB = gramsB[entry.key];
+      if (countB != null) {
+        intersection += entry.value < countB ? entry.value : countB;
+      }
+    }
+    final total = (a.length - 1) + (b.length - 1);
+    return total == 0 ? 0.0 : (2.0 * intersection) / total;
+  }
+
+  static int _sharedMeaningfulCharCount(String a, String b) {
+    final setA = a.runes.toSet();
+    final setB = b.runes.toSet();
+    var count = 0;
+    for (final r in setA) {
+      if (setB.contains(r)) count++;
+    }
+    return count;
+  }
+
+  static int _sharedCjkCount(String a, String b) {
+    final setA = a.runes.where((r) => r >= 0x4E00 && r <= 0x9FFF).toSet();
+    final setB = b.runes.where((r) => r >= 0x4E00 && r <= 0x9FFF).toSet();
+    var count = 0;
+    for (final r in setA) {
+      if (setB.contains(r)) count++;
+    }
+    return count;
+  }
+
+  static bool _isTruncatedTitle(String raw, String core) {
+    final trimmed = raw.trim();
+    return trimmed.endsWith('…') ||
+        trimmed.endsWith('...') ||
+        core.length <= 2;
+  }
+
+  static bool _isCourseCompatible(String courseA, String courseB) {
+    if (courseA.isEmpty || courseB.isEmpty) return true;
+    if (courseA == courseB) return true;
+    final minLen = courseA.length < courseB.length ? courseA.length : courseB.length;
+    if (minLen >= 2 && (courseA.contains(courseB) || courseB.contains(courseA))) {
+      return true;
+    }
+    return _bigramDice(courseA, courseB) >= 0.60 &&
+        _sharedMeaningfulCharCount(courseA, courseB) >= 2;
+  }
+
+  /// 判断两条任务/草稿是否极可能来自多张重叠截图或重复导入的同一条目。
+  /// 严格保护真实考试冲突：同时段不同考场、不同学科的两门考试绝不会被误合并。
+  static bool areLikelySameTask({
+    required TaskKind kindA,
+    required String titleA,
+    String? courseNameA,
+    DateTime? deadlineA,
+    String? locationA,
+    String? seatNumberA,
+    required TaskKind kindB,
+    required String titleB,
+    String? courseNameB,
+    DateTime? deadlineB,
+    String? locationB,
+    String? seatNumberB,
+  }) {
+    if (kindA != kindB) return false;
+
+    final normA = normalizeTitle(titleA);
+    final normB = normalizeTitle(titleB);
+    if (normA.isEmpty || normB.isEmpty) return false;
+
+    final coreA = normalizeCoreTitle(titleA, kind: kindA);
+    final coreB = normalizeCoreTitle(titleB, kind: kindB);
+    final courseA = normalizeCoreTitle(courseNameA ?? '', kind: kindA);
+    final courseB = normalizeCoreTitle(courseNameB ?? '', kind: kindB);
+
+    // 若双方都标注了明确且完全无关的课程名，直接判定为不同任务
+    if (!_isCourseCompatible(courseA, courseB)) {
+      return false;
+    }
+
+    // 同类作业若带有明确不同的序号（如 实验三 vs 实验四），不得按相似度误合并
+    if (kindA == TaskKind.assignment) {
+      final idxA = _extractAssignmentIndex(normA);
+      final idxB = _extractAssignmentIndex(normB);
+      if (idxA != null && idxB != null && idxA != idxB) {
+        return false;
+      }
+    }
+
+    final locA = _normalizeLocation(locationA);
+    final locB = _normalizeLocation(locationB);
+    final locationsMatch = _doLocationsMatch(locA, locB);
+    final locationsClearlyDifferent = _areLocationsClearlyDifferent(locA, locB);
+
+    final seatA = _normalizeSeat(seatNumberA);
+    final seatB = _normalizeSeat(seatNumberB);
+    final seatsMatch = seatA.isNotEmpty && seatB.isNotEmpty && seatA == seatB;
+    final seatsConflict = seatA.isNotEmpty && seatB.isNotEmpty && seatA != seatB;
+
+    final isExactOrCoreEqual =
+        (normA == normB) || (coreA.length >= 2 && coreA == coreB);
+    final coreContainment = coreA.length >= 2 &&
+        coreB.length >= 2 &&
+        (coreA.contains(coreB) || coreB.contains(coreA));
+
+    // 一方有时间、另一方因截图边缘裁切丢失时间：仅在核心标题完全一致（或同考场+包含关系）且无明显冲突时合并
+    if ((deadlineA == null) != (deadlineB == null)) {
+      if (kindA == TaskKind.exam && _hasConflictingExamPhase(titleA, titleB)) {
+        return false;
+      }
+      if (locationsClearlyDifferent || seatsConflict) {
+        return false;
+      }
+      if (kindA == TaskKind.exam &&
+          _isGenericExamTitle(titleA) &&
+          _isGenericExamTitle(titleB)) {
+        return courseA.length >= 2 && courseA == courseB;
+      }
+      if (isExactOrCoreEqual) return true;
+      if (locationsMatch && coreContainment) return true;
+      return false;
+    }
+
+    // 双方都有时间：必须在 15 分钟内（容忍重叠截图轻微 OCR 误读，不吞并不同场次）
+    var exactSameTime = false;
+    if (deadlineA != null && deadlineB != null) {
+      final diffMinutes = deadlineA.difference(deadlineB).inMinutes.abs();
+      if (diffMinutes > 15) return false;
+      exactSameTime = diffMinutes <= 5;
+    }
+
+    if (kindA == TaskKind.exam && _hasConflictingExamPhase(titleA, titleB)) {
+      return false;
+    }
+
+    // 关键负向守卫：若双方都有明确且互不包含的考场/地点，除非核心标题完全一致（且非纯泛化词“期末考试”），否则拒绝合并
+    if (locationsClearlyDifferent) {
+      if (!isExactOrCoreEqual) return false;
+      if (kindA == TaskKind.exam &&
+          _isGenericExamTitle(titleA) &&
+          _isGenericExamTitle(titleB) &&
+          (courseA.isEmpty || courseB.isEmpty)) {
+        return false;
+      }
+    }
+
+    // 1) 标题或核心学科完全一致
+    if (isExactOrCoreEqual) return true;
+
+    // 2) 核心学科包含关系（如「军事理论」vs「军事理论期末考试」、「高等代数」vs「高等代数(双语)」）
+    if (coreContainment) return true;
+
+    // 3) 课程名命中（考试场景下同一时间同一课程必为同场考试，或一方课程名命中另一方核心标题）
+    if (kindA == TaskKind.exam) {
+      bool pairMatches(String x, String y) {
+        if (x.length < 2 || y.length < 2) return false;
+        return x == y || x.contains(y) || y.contains(x);
+      }
+
+      if (pairMatches(courseA, courseB) ||
+          pairMatches(courseA, coreB) ||
+          pairMatches(courseB, coreA)) {
+        return true;
+      }
+    }
+
+    // 4) 核心学科 bigram Dice 相似度 >= 0.60 且至少共享 2 个有效字符（捕获单字 OCR 误读）
+    if (coreA.length >= 2 && coreB.length >= 2) {
+      final dice = _bigramDice(coreA, coreB);
+      final sharedChars = _sharedMeaningfulCharCount(coreA, coreB);
+      if (dice >= 0.60 && sharedChars >= 2) {
+        return true;
+      }
+    }
+
+    // 5) 考试在同一时刻（<= 5 分钟）且同一考场（长度 >= 3 或互包含），叠加座位一致/共享汉字/标题截断
+    if (kindA == TaskKind.exam && exactSameTime && locationsMatch) {
+      if (seatsMatch) return true;
+      if (!seatsConflict &&
+          (_sharedCjkCount(coreA, coreB) >= 1 ||
+              _isTruncatedTitle(titleA, coreA) ||
+              _isTruncatedTitle(titleB, coreB))) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /// 在两个同义标题间择优保留更干净、更完整的标题（避免带原始课号前缀或被截断的标题胜出）。
+  static String pickBetterTitle(
+    String existingTitle,
+    String incomingTitle, {
+    required TaskKind kind,
+  }) {
+    final a = existingTitle.trim();
+    final b = incomingTitle.trim();
+    if (a.isEmpty) return b;
+    if (b.isEmpty) return a;
+    if (a == b) return a;
+
+    int score(String raw) {
+      final hw = _cleanAndHalfWidth(raw);
+      final core = normalizeCoreTitle(raw, kind: kind);
+      var s = 0;
+      // 完整核心学科字数权重最高（优先完整课名，淘汰边缘截断残片如「事理论」）
+      s += core.length * 10;
+      // 惩罚截断标记
+      if (raw.endsWith('…') || raw.endsWith('...')) s -= 40;
+      // 惩罚原始课号前缀/括注（如 (900004020-10) 军事理论）
+      if (_bracketCourseCodeRe.hasMatch(hw) ||
+          _leadingCourseCodeRe.hasMatch(hw)) {
+        s -= 30;
+      }
+      // 惩罚残留乱码或多余内部空白（如「高等代数 期末考试」不如「高等代数期末考试」）
+      if (raw.contains('\uFFFD') || RegExp(r'^[0o][\u4e00-\u9fff]').hasMatch(raw)) {
+        s -= 25;
+      }
+      s -= RegExp(r'\s+').allMatches(raw).length * 4;
+      return s;
+    }
+
+    final scoreA = score(a);
+    final scoreB = score(b);
+    return scoreB > scoreA ? b : a;
+  }
+
+  /// 在两个考场/地点值间择优：非空优先；互包含时保留更完整的（如「江安综合楼B座B303」优于「综合楼B座B303」）。
+  static String? pickBetterLocation(String? existing, String? incoming) {
+    final a = existing?.trim() ?? '';
+    final b = incoming?.trim() ?? '';
+    if (a.isEmpty) return b.isEmpty ? null : b;
+    if (b.isEmpty) return a;
+    final aNoisy = RegExp(r'^[0oO][\u4e00-\u9fff]').hasMatch(a);
+    final bNoisy = RegExp(r'^[0oO][\u4e00-\u9fff]').hasMatch(b);
+    if (aNoisy != bNoisy) return aNoisy ? b : a;
+
+    final locA = _normalizeLocation(a);
+    final locB = _normalizeLocation(b);
+    if (_doLocationsMatch(locA, locB)) {
+      if (locB.length > locA.length) return b;
+      if (locA.length > locB.length) return a;
+    }
+    return a;
+  }
+
+  /// 通用字段择优（课程名、座位号、备注）：非空优先；一方包含另一方时保留更完整的。
+  static String? pickBetterField(String? existing, String? incoming) {
+    final a = existing?.trim() ?? '';
+    final b = incoming?.trim() ?? '';
+    if (a.isEmpty) return b.isEmpty ? null : b;
+    if (b.isEmpty) return a;
+
+    final normA = _cleanAndHalfWidth(a).replaceAll(_punctSpaceRe, '');
+    final normB = _cleanAndHalfWidth(b).replaceAll(_punctSpaceRe, '');
+    if (normB.contains(normA) && normB.length > normA.length) {
+      return b;
+    }
+    return a;
+  }
+
+  /// 合并多张图片识别出的重复条目（支持标题变体、边缘裁切缺时间、轻微时间/字形误差去重，并智能补齐考场/座位/备注）。
+  static List<ParsedTaskDraft> deduplicateDrafts(List<ParsedTaskDraft> drafts) {
     final merged = <ParsedTaskDraft>[];
     for (final incoming in drafts) {
-      final incomingTitle = norm(incoming.title);
-      if (incomingTitle.isEmpty) continue;
+      if (normalizeTitle(incoming.title).isEmpty) continue;
 
       var matchedIdx = -1;
       for (var i = 0; i < merged.length; i++) {
         final existing = merged[i];
-        if (existing.kind != incoming.kind) continue;
-        if (norm(existing.title) != incomingTitle) continue;
-        final existingCourse = existing.courseName?.trim() ?? '';
-        final incomingCourse = incoming.courseName?.trim() ?? '';
-        if (existingCourse.isNotEmpty &&
-            incomingCourse.isNotEmpty &&
-            norm(existingCourse) != norm(incomingCourse)) {
-          continue;
-        }
-        final sameDeadline =
-            (existing.deadline == null && incoming.deadline == null) ||
-                (existing.deadline != null &&
-                    incoming.deadline != null &&
-                    existing.deadline!
-                            .difference(incoming.deadline!)
-                            .inMinutes
-                            .abs() <
-                        2);
-        if (sameDeadline) {
+        if (areLikelySameTask(
+          kindA: existing.kind,
+          titleA: existing.title,
+          courseNameA: existing.courseName,
+          deadlineA: existing.deadline,
+          locationA: existing.location,
+          seatNumberA: existing.seatNumber,
+          kindB: incoming.kind,
+          titleB: incoming.title,
+          courseNameB: incoming.courseName,
+          deadlineB: incoming.deadline,
+          locationB: incoming.location,
+          seatNumberB: incoming.seatNumber,
+        )) {
           matchedIdx = i;
           break;
         }
@@ -501,21 +961,17 @@ class CloudAiService {
       } else {
         final existing = merged[matchedIdx];
         merged[matchedIdx] = ParsedTaskDraft(
-          title: existing.title,
+          title: pickBetterTitle(
+            existing.title,
+            incoming.title,
+            kind: existing.kind,
+          ),
           kind: existing.kind,
-          courseName: (existing.courseName?.trim().isNotEmpty == true)
-              ? existing.courseName
-              : incoming.courseName,
+          courseName: pickBetterField(existing.courseName, incoming.courseName),
           deadline: existing.deadline ?? incoming.deadline,
-          location: (existing.location?.trim().isNotEmpty == true)
-              ? existing.location
-              : incoming.location,
-          seatNumber: (existing.seatNumber?.trim().isNotEmpty == true)
-              ? existing.seatNumber
-              : incoming.seatNumber,
-          note: (existing.note?.trim().isNotEmpty == true)
-              ? existing.note
-              : incoming.note,
+          location: pickBetterLocation(existing.location, incoming.location),
+          seatNumber: pickBetterField(existing.seatNumber, incoming.seatNumber),
+          note: pickBetterField(existing.note, incoming.note),
         );
       }
     }

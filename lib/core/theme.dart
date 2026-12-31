@@ -8,7 +8,7 @@ class AppPalette {
 
   static const Color paperCanvas = Color(0xFFF6F7F9);
   static const Color surfaceCard = Color(0xFFFFFFFF);
-  static const Color hairline = Color(0xFFE5E9F0);
+  static const Color hairline = Color(0xFFE7ECF2);
   static const Color inkPrimary = Color(0xFF131B26);
   static const Color inkSecondary = Color(0xFF5B6778);
   static const Color inkMuted = Color(0xFF8C97A8);
@@ -24,6 +24,20 @@ class AppPalette {
   static const Color calmTealSoft = Color(0xFFF0FDFA);
   static const Color examViolet = Color(0xFF6D28D9);
   static const Color examVioletSoft = Color(0xFFF5F3FF);
+
+  /// 极克制的物理卡片弥散阴影（浅墨低透明度，避免灰重 SaaS 投影）
+  static const List<BoxShadow> cardShadow = [
+    BoxShadow(
+      color: Color(0x0A0F172A),
+      blurRadius: 14,
+      offset: Offset(0, 4),
+    ),
+  ];
+
+  /// 等宽数字特性：用于倒计时、日期时刻与统计数字，避免数字跳动错位
+  static const List<FontFeature> tabularFigures = [
+    FontFeature.tabularFigures(),
+  ];
 
   static Color platformFg(String platform) {
     switch (platform) {
@@ -115,22 +129,37 @@ ThemeData buildAppTheme({
     ),
     cardTheme: CardThemeData(
       color: cardColor,
+      surfaceTintColor: Colors.transparent,
       elevation: 0,
       margin: EdgeInsets.zero,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         side: const BorderSide(color: AppPalette.hairline, width: 1),
       ),
     ),
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: navColor,
-      indicatorColor: AppPalette.cobaltSoft,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: AppPalette.cobaltBrand.withValues(alpha: 0.10),
+      indicatorShape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+      ),
       elevation: 0,
-      height: 64,
+      height: 60,
+      labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+      iconTheme: WidgetStateProperty.resolveWith((states) {
+        final selected = states.contains(WidgetState.selected);
+        return IconThemeData(
+          size: selected ? 22 : 21.5,
+          color: selected ? AppPalette.cobaltBrand : AppPalette.inkSecondary,
+        );
+      }),
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
         return TextStyle(
-          fontSize: 12,
+          fontSize: 11.5,
+          height: 1.15,
+          letterSpacing: -0.1,
           fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
           color: selected ? AppPalette.cobaltBrand : AppPalette.inkSecondary,
         );
@@ -140,14 +169,29 @@ ThemeData buildAppTheme({
       backgroundColor: cardColor,
       selectedColor: AppPalette.cobaltSoft,
       checkmarkColor: AppPalette.cobaltBrand,
-      side: const BorderSide(color: AppPalette.hairline),
+      surfaceTintColor: Colors.transparent,
+      shadowColor: Colors.transparent,
+      selectedShadowColor: Colors.transparent,
+      elevation: 0,
+      pressElevation: 0,
+      side: const BorderSide(color: AppPalette.hairline, width: 1),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
       labelPadding: const EdgeInsets.symmetric(horizontal: 3),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(999)),
       labelStyle: const TextStyle(
         fontSize: 12.5,
         fontWeight: FontWeight.w500,
         color: AppPalette.inkPrimary,
+      ),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: AppPalette.surfaceCard,
+      surfaceTintColor: Colors.transparent,
+      elevation: 4,
+      shadowColor: const Color(0x180F172A),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: const BorderSide(color: AppPalette.hairline),
       ),
     ),
     bottomSheetTheme: const BottomSheetThemeData(

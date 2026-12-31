@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/models/task_item.dart';
 import '../../core/theme.dart';
@@ -10,6 +11,7 @@ import '../../services/local_attachment_service.dart';
 import '../widgets/add_task_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/hidden_items_sheet.dart';
+import 'calendar_view_page.dart';
 
 class _ExamUndoAction {
   const _ExamUndoAction({
@@ -56,6 +58,7 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
 
   Future<void> _performUndo() async {
     if (_isUndoing || _undoStack.isEmpty) return;
+    HapticFeedback.lightImpact();
     final action = _undoStack.removeLast();
     _isUndoing = true;
     if (mounted) setState(() {});
@@ -109,6 +112,7 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
   }
 
   Future<void> _handleToggleDone(TaskItem exam) async {
+    HapticFeedback.lightImpact();
     final wasDone = exam.status.isDone;
     await controller.toggleTaskDone(exam);
     final label = wasDone ? '恢复待考「${exam.title}」' : '标记「${exam.title}」已考完';
@@ -139,6 +143,7 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
   Future<void> _handleSetProgress(TaskItem exam, int nextProgress) async {
     final prevProgress = controller.examReviewProgressFor(exam.id);
     if (prevProgress == nextProgress) return;
+    HapticFeedback.selectionClick();
     await controller.setExamReviewProgress(exam.id, nextProgress);
     final label = '「${exam.title}」进度设为 $nextProgress%';
     _pushUndo(
@@ -287,6 +292,40 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
     return '${two(dt.hour)}:${two(dt.minute)}';
   }
 
+  String _formatHeroDateClock(DateTime dt) {
+    final wd = '周${_weekdays[dt.weekday - 1]}';
+    return '${dt.month}月${dt.day}日 $wd ${_formatClock(dt)}';
+  }
+
+  String _formatHeroCountdown(DateTime deadline, DateTime now) {
+    final diff = deadline.difference(now);
+    if (diff.isNegative) {
+      final ago = diff.abs();
+      if (ago.inDays >= 1) return '已过 ${ago.inDays} 天';
+      if (ago.inHours >= 1) return '已过 ${ago.inHours} 小时';
+      return '已过 ${ago.inMinutes.clamp(1, 59)} 分';
+    }
+    if (diff.inDays >= 1) {
+      final h = diff.inHours % 24;
+      return h > 0 ? '${diff.inDays} 天 $h 小时' : '${diff.inDays} 天';
+    }
+    if (diff.inHours >= 1) {
+      final m = diff.inMinutes % 60;
+      return m > 0 ? '${diff.inHours} 小时 $m 分' : '${diff.inHours} 小时';
+    }
+    return '${diff.inMinutes.clamp(1, 59)} 分钟';
+  }
+
+  TaskItem? _pickNextExam(List<TaskItem> pendingExams, DateTime now) {
+    final timed = pendingExams.where((e) => e.deadline != null).toList()
+      ..sort((a, b) => a.deadline!.compareTo(b.deadline!));
+    if (timed.isEmpty) return null;
+    for (final e in timed) {
+      if (e.deadline!.isAfter(now)) return e;
+    }
+    return timed.last;
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -301,6 +340,7 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
           for (final c in conflicts) ...[c.first.id, c.second.id],
         };
         final nextCountdown = ExamWeekHelper.nextExamCountdown(pendingExams, now);
+        final nextExam = _pickNextExam(pendingExams, now);
         final hiddenExamCount = controller.hiddenTasks
             .where((t) => t.kind == TaskKind.exam)
             .length;
@@ -340,11 +380,18 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
         final effectiveSummaryCardColor = useCustomExamBackdrop
             ? examCardColor
             : (baseTheme.cardTheme.color ?? AppPalette.surfaceCard);
+        final heroSurfaceAlpha =
+            hasExistingExamBg ? appearance.cardOpacity.clamp(0.88, 0.98) : 1.0;
 
         final scaffold = Scaffold(
           backgroundColor: useCustomExamBackdrop ? Colors.transparent : null,
           appBar: AppBar(
-            title: const Text('考试周'),
+            titleSpacing: 12,
+            title: const Text(
+              '考试周',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
             actions: [
               if (_undoStack.isNotEmpty)
                 Tooltip(
@@ -352,43 +399,63 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
                   child: TextButton.icon(
                     key: const Key('exam_week_appbar_undo'),
                     style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      minimumSize: const Size(0, 36),
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      minimumSize: const Size(0, 34),
                       visualDensity: VisualDensity.compact,
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                     onPressed: _isUndoing ? null : _performUndo,
-                    icon: const Icon(Icons.undo_rounded, size: 17),
-                    label: const Text('撤销', style: TextStyle(fontSize: 12.5)),
+                    icon: const Icon(Icons.undo_rounded, size: 16),
+                    label: const Text('撤销', style: TextStyle(fontSize: 12)),
                   ),
                 ),
               if (hiddenExamCount > 0)
                 TextButton.icon(
                   key: const Key('exam_week_appbar_hidden'),
                   style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    minimumSize: const Size(0, 36),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    minimumSize: const Size(0, 34),
                     visualDensity: VisualDensity.compact,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
                   onPressed: () => _openHiddenSheet(context),
-                  icon: const Icon(Icons.visibility_off_outlined, size: 15.5),
+                  icon: const Icon(Icons.visibility_off_outlined, size: 15),
                   label: Text(
                     '已隐藏($hiddenExamCount)',
-                    style: const TextStyle(fontSize: 12),
+                    style: const TextStyle(fontSize: 11.5),
                   ),
                 ),
+              IconButton(
+                key: const Key('exam_week_appbar_calendar'),
+                tooltip: '考试周表 / 月历',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 34, minHeight: 36),
+                visualDensity: VisualDensity.compact,
+                onPressed: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => CalendarViewPage(
+                        controller: controller,
+                        scope: CalendarViewScope.examsOnly,
+                      ),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.calendar_month_outlined, size: 20),
+              ),
               TextButton.icon(
                 style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  minimumSize: const Size(0, 36),
+                  padding: const EdgeInsets.symmetric(horizontal: 5),
+                  minimumSize: const Size(0, 34),
                   visualDensity: VisualDensity.compact,
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: () => _openAddExamSheet(context, tabIndex: 2),
-                icon: const Icon(Icons.document_scanner_outlined, size: 17),
-                label: const Text('识图导考表', style: TextStyle(fontSize: 12.5)),
+                icon: const Icon(Icons.document_scanner_outlined, size: 16),
+                label: const Text('识图导考表', style: TextStyle(fontSize: 12)),
               ),
+              const SizedBox(width: 2),
             ],
           ),
           floatingActionButton: FloatingActionButton.extended(
@@ -402,50 +469,65 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
           body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 6, 16, 96),
             children: [
-              // 顶部考试周总览指标卡
-              Container(
-                padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-                decoration: BoxDecoration(
-                  color: effectiveSummaryCardColor,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AppPalette.hairline),
-                ),
-                child: IntrinsicHeight(
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _ExamMetric(
-                          label: '待考场次',
-                          value: '${pendingExams.length}',
-                          accent: pendingExams.isNotEmpty
-                              ? AppPalette.examViolet
-                              : AppPalette.inkPrimary,
+              // 顶部期末作战主视觉：有即将到来的定时待考时展示 Hero 倒计时卡；否则展示简洁三联指标卡
+              if (nextExam != null)
+                _NextExamHeroCard(
+                  key: const Key('exam_week_next_hero'),
+                  exam: nextExam,
+                  dateClockLabel: _formatHeroDateClock(nextExam.deadline!),
+                  countdownLabel: _formatHeroCountdown(nextExam.deadline!, now),
+                  isOverdue: nextExam.deadline!.isBefore(now),
+                  hasConflict: conflictIds.contains(nextExam.id),
+                  pendingCount: pendingExams.length,
+                  doneCount: doneExams.length,
+                  reviewProgress: controller.examReviewProgressFor(nextExam.id),
+                  surfaceAlpha: heroSurfaceAlpha,
+                )
+              else
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                  decoration: BoxDecoration(
+                    color: effectiveSummaryCardColor,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: AppPalette.hairline),
+                  ),
+                  child: IntrinsicHeight(
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _ExamMetric(
+                            label: '待考场次',
+                            value: '${pendingExams.length}',
+                            accent: pendingExams.isNotEmpty
+                                ? AppPalette.examViolet
+                                : AppPalette.inkPrimary,
+                          ),
                         ),
-                      ),
-                      const VerticalDivider(width: 1, thickness: 1),
-                      Expanded(
-                        child: _ExamMetric(
-                          label: '距下一场',
-                          value: nextCountdown ?? '--',
-                          accent: nextCountdown != null
-                              ? AppPalette.cobaltBrand
-                              : AppPalette.inkMuted,
+                        const VerticalDivider(width: 1, thickness: 1),
+                        Expanded(
+                          child: _ExamMetric(
+                            label: '距下一场',
+                            value: nextCountdown ?? '--',
+                            accent: nextCountdown != null
+                                ? AppPalette.cobaltBrand
+                                : AppPalette.inkMuted,
+                          ),
                         ),
-                      ),
-                      const VerticalDivider(width: 1, thickness: 1),
-                      Expanded(
-                        child: _ExamMetric(
-                          label: '时间冲突',
-                          value: '${conflicts.length}',
-                          accent: conflicts.isNotEmpty
-                              ? AppPalette.urgencyRed
-                              : AppPalette.calmTeal,
+                        const VerticalDivider(width: 1, thickness: 1),
+                        Expanded(
+                          child: _ExamMetric(
+                            label: '时间冲突',
+                            value: '${conflicts.length}',
+                            accent: conflicts.isNotEmpty
+                                ? AppPalette.urgencyRed
+                                : AppPalette.calmTeal,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
-              ),
 
               // 冲突检测告警卡片
               if (conflicts.isNotEmpty) ...[
@@ -454,7 +536,7 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     color: AppPalette.urgencyRedSoft,
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(14),
                     border: Border.all(
                       color: AppPalette.urgencyRed.withValues(alpha: 0.35),
                     ),
@@ -470,12 +552,14 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
                             color: AppPalette.urgencyRed,
                           ),
                           SizedBox(width: 6),
-                          Text(
-                            '检测到考试时间冲突，请立即核对教务安排',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: AppPalette.urgencyRed,
+                          Expanded(
+                            child: Text(
+                              '检测到考试时间冲突，请立即核对教务安排',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: AppPalette.urgencyRed,
+                              ),
                             ),
                           ),
                         ],
@@ -508,6 +592,10 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
               const SizedBox(height: 14),
               if (exams.isEmpty)
                 Card(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: const BorderSide(color: AppPalette.hairline),
+                  ),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 20,
@@ -551,69 +639,58 @@ class _ExamWeekPageState extends State<ExamWeekPage> {
                 )
               else ...[
                 for (final entry in groupedPending.entries) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 6, 2, 8),
-                    child: Text(
-                      entry.key,
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppPalette.inkSecondary,
-                      ),
-                    ),
+                  _TimelineDateHeader(
+                    label: entry.key,
+                    count: entry.value.length,
+                    accent: entry.value.any((e) => conflictIds.contains(e.id))
+                        ? AppPalette.urgencyRed
+                        : AppPalette.examViolet,
                   ),
-                  for (final exam in entry.value)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
+                  for (var i = 0; i < entry.value.length; i++)
+                    _TimelineExamRow(
+                      nodeState: conflictIds.contains(entry.value[i].id)
+                          ? _TimelineNodeState.conflict
+                          : _TimelineNodeState.upcoming,
+                      isLastInGroup: i == entry.value.length - 1,
                       child: _buildExamCard(
                         context,
-                        exam: exam,
+                        exam: entry.value[i],
                         now: now,
-                        hasConflict: conflictIds.contains(exam.id),
+                        hasConflict: conflictIds.contains(entry.value[i].id),
                       ),
                     ),
                 ],
                 if (untimedPending.isNotEmpty) ...[
-                  const Padding(
-                    padding: EdgeInsets.fromLTRB(2, 6, 2, 8),
-                    child: Text(
-                      '待定时间',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppPalette.inkSecondary,
-                      ),
-                    ),
+                  _TimelineDateHeader(
+                    label: '待定时间',
+                    count: untimedPending.length,
+                    accent: AppPalette.inkSecondary,
                   ),
-                  for (final exam in untimedPending)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
+                  for (var i = 0; i < untimedPending.length; i++)
+                    _TimelineExamRow(
+                      nodeState: _TimelineNodeState.upcoming,
+                      isLastInGroup: i == untimedPending.length - 1,
                       child: _buildExamCard(
                         context,
-                        exam: exam,
+                        exam: untimedPending[i],
                         now: now,
                         hasConflict: false,
                       ),
                     ),
                 ],
                 if (doneExams.isNotEmpty) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(2, 10, 2, 8),
-                    child: Text(
-                      '已考完（${doneExams.length}）',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppPalette.inkMuted,
-                      ),
-                    ),
+                  _TimelineDateHeader(
+                    label: '已考完（${doneExams.length}）',
+                    accent: AppPalette.calmTeal,
+                    muted: true,
                   ),
-                  for (final exam in doneExams)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
+                  for (var i = 0; i < doneExams.length; i++)
+                    _TimelineExamRow(
+                      nodeState: _TimelineNodeState.completed,
+                      isLastInGroup: i == doneExams.length - 1,
                       child: _buildExamCard(
                         context,
-                        exam: exam,
+                        exam: doneExams[i],
                         now: now,
                         hasConflict: false,
                       ),
@@ -749,6 +826,7 @@ class _ExamMetric extends StatelessWidget {
             fontSize: 16.5,
             fontWeight: FontWeight.w700,
             color: accent,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
         ),
         const SizedBox(height: 2),
@@ -762,6 +840,548 @@ class _ExamMetric extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+/// 期末作战主视觉 Hero 倒计时卡：
+/// 深靛墨学术质感表面 + 左侧紫罗兰/警戒细光轨 + 等宽大号倒计时 + 考场/座位速览 + 复习进度条。
+class _NextExamHeroCard extends StatelessWidget {
+  const _NextExamHeroCard({
+    super.key,
+    required this.exam,
+    required this.dateClockLabel,
+    required this.countdownLabel,
+    required this.isOverdue,
+    required this.hasConflict,
+    required this.pendingCount,
+    required this.doneCount,
+    required this.reviewProgress,
+    required this.surfaceAlpha,
+  });
+
+  final TaskItem exam;
+  final String dateClockLabel;
+  final String countdownLabel;
+  final bool isOverdue;
+  final bool hasConflict;
+  final int pendingCount;
+  final int doneCount;
+  final int reviewProgress;
+  final double surfaceAlpha;
+
+  @override
+  Widget build(BuildContext context) {
+    final accentColor = (hasConflict || isOverdue)
+        ? const Color(0xFFF87171)
+        : const Color(0xFFA78BFA);
+    final hasLocation =
+        exam.location != null && exam.location!.trim().isNotEmpty;
+    final hasSeat =
+        exam.seatNumber != null && exam.seatNumber!.trim().isNotEmpty;
+    final baseFont = DefaultTextStyle.of(context).style;
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            const Color(0xFF191E34).withValues(alpha: surfaceAlpha),
+            const Color(0xFF262348).withValues(alpha: surfaceAlpha),
+          ],
+        ),
+        border: Border.all(
+          color: (hasConflict || isOverdue)
+              ? const Color(0xFFF87171).withValues(alpha: 0.42)
+              : Colors.white.withValues(alpha: 0.10),
+        ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x22191E34),
+            blurRadius: 16,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(17),
+        child: Stack(
+          children: [
+            // 左侧 3.5px 细腻强调光轨
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: 3.5,
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: accentColor),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(17, 14, 15, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // 顶部眉标：下一场考试 + 待考/已考摘要
+                  Row(
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          color: accentColor,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '下一场考试',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 0.3,
+                          color: accentColor,
+                        ),
+                      ),
+                      const Spacer(),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '待考 $pendingCount 场 · 已考 $doneCount 场',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white.withValues(alpha: 0.86),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  // 焦点考试标题（使用 RichText 保持字体缩放与无障碍一致，且不干扰单考试测试中的精确文本断言）
+                  RichText(
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textScaler: MediaQuery.textScalerOf(context),
+                    text: TextSpan(
+                      text: exam.title,
+                      style: baseFont.copyWith(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800,
+                        color: Colors.white,
+                        height: 1.24,
+                        letterSpacing: -0.2,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  // 大号等宽倒计时 + 精准日期时刻
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        countdownLabel,
+                        style: TextStyle(
+                          fontSize: 23,
+                          fontWeight: FontWeight.w800,
+                          height: 1.15,
+                          letterSpacing: -0.4,
+                          color: (hasConflict || isOverdue)
+                              ? const Color(0xFFFCA5A5)
+                              : Colors.white,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.09),
+                          borderRadius: BorderRadius.circular(7),
+                        ),
+                        child: Text(
+                          dateClockLabel,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white.withValues(alpha: 0.82),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      if (hasConflict)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF87171)
+                                .withValues(alpha: 0.20),
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(
+                              color: const Color(0xFFF87171)
+                                  .withValues(alpha: 0.45),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.warning_amber_rounded,
+                                size: 12,
+                                color: Color(0xFFFCA5A5),
+                              ),
+                              SizedBox(width: 3),
+                              Text(
+                                '时间冲突',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFFFCA5A5),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (hasLocation || hasSeat) ...[
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 7,
+                      runSpacing: 6,
+                      children: [
+                        if (hasLocation)
+                          _HeroMetaPill(
+                            icon: Icons.place_outlined,
+                            label: exam.location!.trim(),
+                            highlight: false,
+                          ),
+                        if (hasSeat)
+                          _HeroMetaPill(
+                            icon: Icons.event_seat_outlined,
+                            label: '座位 ${exam.seatNumber!.trim()}',
+                            highlight: true,
+                          ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 11),
+                  // 复习进度条
+                  Row(
+                    children: [
+                      Text(
+                        '复习进度 $reviewProgress%',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white.withValues(alpha: 0.82),
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(999),
+                          child: LinearProgressIndicator(
+                            value: reviewProgress / 100.0,
+                            minHeight: 5.5,
+                            backgroundColor:
+                                Colors.white.withValues(alpha: 0.14),
+                            color: reviewProgress >= 100
+                                ? const Color(0xFF2DD4BF)
+                                : const Color(0xFFA78BFA),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HeroMetaPill extends StatelessWidget {
+  const _HeroMetaPill({
+    required this.icon,
+    required this.label,
+    required this.highlight,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool highlight;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4.5),
+      decoration: BoxDecoration(
+        color: highlight
+            ? const Color(0xFFA78BFA).withValues(alpha: 0.22)
+            : Colors.white.withValues(alpha: 0.11),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: highlight
+              ? const Color(0xFFC4B5FD).withValues(alpha: 0.35)
+              : Colors.white.withValues(alpha: 0.14),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            icon,
+            size: 13.5,
+            color: highlight
+                ? const Color(0xFFDDD6FE)
+                : Colors.white.withValues(alpha: 0.85),
+          ),
+          const SizedBox(width: 4.5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: highlight ? FontWeight.w700 : FontWeight.w600,
+                color: highlight ? const Color(0xFFEDE9FE) : Colors.white,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _TimelineNodeState { conflict, upcoming, completed }
+
+class _TimelineDateHeader extends StatelessWidget {
+  const _TimelineDateHeader({
+    required this.label,
+    required this.accent,
+    this.count,
+    this.muted = false,
+  });
+
+  final String label;
+  final Color accent;
+  final int? count;
+  final bool muted;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 6, bottom: 6),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 22,
+            child: Center(
+              child: Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: muted ? 0.5 : 0.7),
+                  shape: BoxShape.circle,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 4),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: muted ? AppPalette.inkMuted : AppPalette.inkSecondary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          if (count != null && count! > 1)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                '$count 场',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: accent,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 纵向时间轴行：左侧 22px 细轨 + 语义节点，右侧承载考试卡片；
+/// 采用 Stack + Positioned 避免 IntrinsicHeight 在流式列表中的额外布局开销与溢出风险。
+class _TimelineExamRow extends StatelessWidget {
+  const _TimelineExamRow({
+    required this.nodeState,
+    required this.isLastInGroup,
+    required this.child,
+  });
+
+  final _TimelineNodeState nodeState;
+  final bool isLastInGroup;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final railColor = switch (nodeState) {
+      _TimelineNodeState.conflict =>
+        AppPalette.urgencyRed.withValues(alpha: 0.28),
+      _TimelineNodeState.upcoming =>
+        AppPalette.examViolet.withValues(alpha: 0.20),
+      _TimelineNodeState.completed =>
+        AppPalette.calmTeal.withValues(alpha: 0.22),
+    };
+
+    return Stack(
+      children: [
+        // 上段连接轨：从日期头 / 上一张卡片底部衔接至本节点中心
+        Positioned(
+          left: 10.25,
+          top: 0,
+          height: 22,
+          width: 1.5,
+          child: DecoratedBox(
+            decoration: BoxDecoration(color: railColor),
+          ),
+        ),
+        // 下段连接轨：同组还有后续考试时向下延续至行底
+        if (!isLastInGroup)
+          Positioned(
+            left: 10.25,
+            top: 22,
+            bottom: 0,
+            width: 1.5,
+            child: DecoratedBox(
+              decoration: BoxDecoration(color: railColor),
+            ),
+          ),
+        // 右侧考试卡片主体
+        Padding(
+          padding: const EdgeInsets.only(left: 26, bottom: 10),
+          child: child,
+        ),
+        // 左侧语义圆点节点（与卡片顶部时间徽章齐平）
+        Positioned(
+          left: 0,
+          top: 11,
+          width: 22,
+          height: 22,
+          child: Center(child: _TimelineNode(state: nodeState)),
+        ),
+      ],
+    );
+  }
+}
+
+class _TimelineNode extends StatelessWidget {
+  const _TimelineNode({required this.state});
+
+  final _TimelineNodeState state;
+
+  @override
+  Widget build(BuildContext context) {
+    switch (state) {
+      case _TimelineNodeState.conflict:
+        return Container(
+          width: 20,
+          height: 20,
+          decoration: BoxDecoration(
+            color: AppPalette.urgencyRed.withValues(alpha: 0.16),
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: AppPalette.urgencyRed.withValues(alpha: 0.50),
+              width: 1.5,
+            ),
+          ),
+          child: Center(
+            child: Container(
+              width: 9,
+              height: 9,
+              decoration: BoxDecoration(
+                color: AppPalette.urgencyRed,
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.white, width: 1.2),
+              ),
+            ),
+          ),
+        );
+      case _TimelineNodeState.upcoming:
+        return Container(
+          width: 15,
+          height: 15,
+          decoration: BoxDecoration(
+            color: AppPalette.examVioletSoft,
+            shape: BoxShape.circle,
+            border: Border.all(color: AppPalette.examViolet, width: 2),
+          ),
+          child: Center(
+            child: Container(
+              width: 5,
+              height: 5,
+              decoration: const BoxDecoration(
+                color: AppPalette.examViolet,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        );
+      case _TimelineNodeState.completed:
+        return Container(
+          width: 18,
+          height: 18,
+          decoration: BoxDecoration(
+            color: AppPalette.calmTealSoft,
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: AppPalette.calmTeal.withValues(alpha: 0.65),
+              width: 1.5,
+            ),
+          ),
+          child: const Icon(
+            Icons.check_rounded,
+            size: 11.5,
+            color: AppPalette.calmTeal,
+          ),
+        );
+    }
   }
 }
 
@@ -807,8 +1427,11 @@ class _ExamWeekCard extends StatelessWidget {
         : AppPalette.hairline;
 
     return Card(
+      elevation: hasConflict ? 0 : 0.6,
+      shadowColor: AppPalette.inkPrimary.withValues(alpha: 0.08),
+      surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(16),
         side: BorderSide(color: borderColor),
       ),
       child: Padding(
@@ -831,13 +1454,14 @@ class _ExamWeekCard extends StatelessWidget {
                           : (isDone
                               ? AppPalette.calmTealSoft
                               : AppPalette.examVioletSoft),
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(9),
                     ),
                     child: Text(
                       _formatClock(exam.deadline!),
                       style: TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w700,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                         color: hasConflict
                             ? AppPalette.urgencyRed
                             : (isDone
@@ -864,32 +1488,67 @@ class _ExamWeekCard extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 3),
-                      Text(
-                        isDone ? '已考完' : exam.countdownText(now),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: hasConflict
-                              ? AppPalette.urgencyRed
-                              : (isDone
-                                  ? AppPalette.calmTeal
-                                  : AppPalette.examViolet),
-                        ),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (hasConflict)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: AppPalette.urgencyRedSoft,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: AppPalette.urgencyRed
+                                      .withValues(alpha: 0.32),
+                                ),
+                              ),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.warning_amber_rounded,
+                                    size: 12,
+                                    color: AppPalette.urgencyRed,
+                                  ),
+                                  SizedBox(width: 2.5),
+                                  Text(
+                                    '时间冲突',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppPalette.urgencyRed,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          Text(
+                            isDone ? '已考完' : exam.countdownText(now),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                              color: hasConflict
+                                  ? AppPalette.urgencyRed
+                                  : (isDone
+                                      ? AppPalette.calmTeal
+                                      : AppPalette.examViolet),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 ),
-                TextButton(
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                    minimumSize: const Size(0, 32),
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  onPressed: onToggleDone,
-                  child: Text(isDone ? '恢复待考' : '已考完'),
-                ),
                 PopupMenuButton<String>(
+                  key: Key('exam_card_more_${exam.id}'),
                   tooltip: '更多操作',
                   padding: const EdgeInsets.all(4),
                   constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
@@ -900,6 +1559,9 @@ class _ExamWeekCard extends StatelessWidget {
                   ),
                   onSelected: (value) {
                     switch (value) {
+                      case 'toggle_done':
+                        onToggleDone();
+                        break;
                       case 'edit':
                         onEditLocal?.call();
                         break;
@@ -912,6 +1574,24 @@ class _ExamWeekCard extends StatelessWidget {
                     }
                   },
                   itemBuilder: (_) => [
+                    PopupMenuItem<String>(
+                      value: 'toggle_done',
+                      child: Row(
+                        children: [
+                          Icon(
+                            isDone
+                                ? Icons.replay_rounded
+                                : Icons.check_circle_outline,
+                            size: 17,
+                            color: isDone
+                                ? AppPalette.examViolet
+                                : AppPalette.calmTeal,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(isDone ? '恢复待考' : '标记已考完'),
+                        ],
+                      ),
+                    ),
                     if (onEditLocal != null)
                       const PopupMenuItem<String>(
                         value: 'edit',
@@ -1018,6 +1698,7 @@ class _ExamWeekCard extends StatelessWidget {
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
                       color: AppPalette.inkPrimary,
+                      fontFeatures: [FontFeature.tabularFigures()],
                     ),
                   ),
                 ],
