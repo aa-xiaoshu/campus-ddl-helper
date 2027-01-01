@@ -146,7 +146,7 @@ class BackupService {
     }
     final schemaVersion = decoded['schemaVersion'];
     if (schemaVersion is! int || schemaVersion < 1) {
-      throw const FormatException('缺少有效的 schemaVersion 字段，无法识别为高校 DDL 助手备份');
+      throw const FormatException('缺少有效的 schemaVersion 字段，无法识别为卡点备份');
     }
 
     final exportedAtRaw = decoded['exportedAt']?.toString();

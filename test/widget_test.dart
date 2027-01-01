@@ -787,7 +787,7 @@ void main() {
 
     expect(find.byType(FeatureGuidePage), findsOneWidget);
     expect(find.text('30 秒上手指南'), findsOneWidget);
-    expect(find.textContaining('导入高校DDL'), findsOneWidget);
+    expect(find.textContaining('导入卡点'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await tester.pageBack();

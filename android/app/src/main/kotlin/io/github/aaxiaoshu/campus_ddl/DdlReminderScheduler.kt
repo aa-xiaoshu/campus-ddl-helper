@@ -78,7 +78,7 @@ object DdlReminderScheduler {
             context = context,
             id = TEST_REMINDER_ID,
             triggerAtMs = triggerAtMs,
-            title = "测试提醒 · 高校 DDL 助手",
+            title = "测试提醒 · 卡点",
             body = "收到这条通知说明本机定时提醒通路正常，考前与作业截止前都能准时叫你。"
         )
     }

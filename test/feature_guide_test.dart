@@ -69,8 +69,8 @@ void main() {
       expect(find.text('长按复制'), findsOneWidget);
       expect(find.text('用其他应用打开'), findsOneWidget);
       expect(find.textContaining('挂到已有'), findsNWidgets(2));
-      expect(find.text('导入高校DDL'), findsOneWidget);
-      expect(find.textContaining('导入高校DDL'), findsOneWidget);
+      expect(find.text('导入卡点'), findsOneWidget);
+      expect(find.textContaining('导入卡点'), findsOneWidget);
 
       // Verify 3-view mini thumbnail labels
       expect(find.text('清单列表'), findsOneWidget);

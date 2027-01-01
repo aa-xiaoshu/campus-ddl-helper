@@ -514,7 +514,7 @@ class _WeChatImportDiagram extends StatelessWidget {
             accent: AppPalette.cobaltBrand,
             steps: const ['长按复制', '粘贴并解析', '+ 追加下一条'],
             extraNote: 'QQ / 浏览器选字也能点悬浮条',
-            extraChip: '导入高校DDL',
+            extraChip: '导入卡点',
           ),
           const Divider(height: 14, color: AppPalette.hairline),
           const _ImportStepStrip(

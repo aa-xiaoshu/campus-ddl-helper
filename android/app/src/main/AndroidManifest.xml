@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
-        android:label="高校 DDL 助手"
+        android:label="卡点"
         android:name="${applicationName}"
         android:allowBackup="false"
         android:fullBackupContent="false"
@@ -80,11 +80,11 @@
             </intent-filter>
         </activity>
 
-        <!-- 5) 微信 / QQ / 钉钉 划词菜单直达：选中通知文本后悬浮条直接显示「导入高校DDL」（不产生额外桌面图标） -->
+        <!-- 5) 微信 / QQ / 钉钉 划词菜单直达：选中通知文本后悬浮条直接显示「导入卡点」（不产生额外桌面图标） -->
         <activity-alias
             android:name=".ProcessTextAlias"
             android:targetActivity=".MainActivity"
-            android:label="导入高校DDL"
+            android:label="导入卡点"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.PROCESS_TEXT" />

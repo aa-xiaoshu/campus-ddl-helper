@@ -13,7 +13,7 @@ class DdlAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val notificationId = intent.getIntExtra("id", (System.currentTimeMillis() % 100000).toInt())
         val title = intent.getStringExtra("title") ?: "作业与考试截止提醒"
-        val body = intent.getStringExtra("body") ?: "请打开高校 DDL 助手查看即将到期的任务"
+        val body = intent.getStringExtra("body") ?: "请打开卡点查看即将到期的任务"
 
         ensureChannel(context)
 

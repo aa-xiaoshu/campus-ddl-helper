@@ -327,6 +327,6 @@ void main() {
     // Clean activity-alias for floating text toolbar
     expect(xml, contains('<activity-alias'));
     expect(xml, contains('android:targetActivity=".MainActivity"'));
-    expect(xml, contains('android:label="导入高校DDL"'));
+    expect(xml, contains('android:label="导入卡点"'));
   });
 }
